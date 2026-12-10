@@ -2059,6 +2059,208 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
   }
 });
 
+app.post('/api/cloud/hydrate-file', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
+  try {
+    const cloudFileId = String(req.body?.cloudFileId || '').trim();
+    const fileName = String(req.body?.fileName || 'cloud-file').trim();
+    const datasetName = String(req.body?.datasetName || fileName.replace(/\.[^.]+$/, '')).trim();
+    const kind = req.body?.kind === 'spreadsheet' ? 'spreadsheet' : 'pdf';
+    const totalPages = Math.max(1, Number(req.body?.totalPages || 1));
+    const isFinalChunk = req.body?.isFinalChunk !== false;
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+
+    if (!cloudFileId) {
+      res.status(400).json({ error: 'cloudFileId is required.' });
+      return;
+    }
+
+    const versionTag = `cloud:${cloudFileId.slice(0, 40)}`;
+    let datasetId = Number(req.body?.datasetId || 0);
+
+    if (datasetId <= 0) {
+      const existingDs = await db
+        .select()
+        .from(datasets)
+        .where(eq(datasets.version, versionTag))
+        .limit(1);
+
+      if (existingDs[0]) {
+        datasetId = existingDs[0].id;
+      } else {
+        const first = rows[0] ?? {};
+        const [created] = await db
+          .insert(datasets)
+          .values({
+            name: datasetName || fileName,
+            sourceAuthority: 'Cloud Synced Voter Roll',
+            version: versionTag,
+            district: normalizeBengaliText(String(req.body?.district || first.district || 'লক্ষ্মীপুর')),
+            upazila: normalizeBengaliText(String(req.body?.upazila || first.upazila || 'লক্ষ্মীপুর সদর')),
+            unionMunicipality: normalizeBengaliText(
+              String(req.body?.unionMunicipality || first.unionMunicipality || 'লাহারকান্দি ইউনিয়ন')
+            ),
+            wardNo: normalizeBengaliText(String(req.body?.wardNo || first.wardNo || '৩')),
+            area: normalizeBengaliText(String(req.body?.area || first.area || '')),
+            isActive: true,
+            offlineAllowed: true,
+            importedByUserId: req.authUser!.id,
+          })
+          .returning();
+        datasetId = created.id;
+      }
+    }
+
+    let insertedRows = 0;
+    if (rows.length > 0) {
+      const candidatePayloads: Array<typeof voters.$inferInsert> = [];
+      const seenInChunk = new Set<string>();
+
+      for (let i = 0; i < rows.length; i++) {
+        const raw = rows[i] ?? {};
+        const voterNameBn = normalizeBengaliText(String(raw.voterNameBn || ''));
+        const voterNo = normalizeDigitsToEn(String(raw.voterNo || '')).replace(/\s+/g, '');
+        if (!voterNameBn || !voterNo || seenInChunk.has(voterNo)) continue;
+        seenInChunk.add(voterNo);
+
+        const serialNo = normalizeBengaliText(String(raw.serialNo || i + 1));
+        const fatherVal = normalizeBengaliText(String(raw.fatherName || ''));
+        const motherVal = normalizeBengaliText(String(raw.motherName || ''));
+        const dobVal = normalizeDobFormat(String(raw.dateOfBirth || ''));
+        const occVal = normalizeBengaliText(String(raw.occupation || ''));
+        const addrVal = normalizeBengaliText(String(raw.houseAddress || ''));
+        const areaVal = normalizeBengaliText(String(raw.area || req.body?.area || 'General'));
+        const wardVal = normalizeBengaliText(String(raw.wardNo || req.body?.wardNo || '1'));
+        const unionVal = normalizeBengaliText(
+          String(raw.unionMunicipality || req.body?.unionMunicipality || 'General')
+        );
+        const upazilaVal = normalizeBengaliText(String(raw.upazila || req.body?.upazila || 'General'));
+        const districtVal = normalizeBengaliText(String(raw.district || req.body?.district || 'General'));
+        const nameEnVal = String(raw.voterNameEn || '').trim();
+        const rawGender = String(raw.gender || 'male').toLowerCase();
+
+        candidatePayloads.push({
+          datasetId,
+          serialNo,
+          serialNum: parseSerialNumber(serialNo),
+          voterNo,
+          voterNameBn,
+          voterNameEn: nameEnVal,
+          fatherName: fatherVal,
+          motherName: motherVal,
+          parentsStatus: String(raw.parentsStatus || 'both_alive'),
+          dateOfBirth: dobVal,
+          age: computeAgeFromDob(dobVal),
+          gender:
+            rawGender.includes('f') || rawGender.includes('মহিলা')
+              ? 'female'
+              : rawGender.includes('other') || rawGender.includes('অন্যান্য')
+                ? 'other'
+                : 'male',
+          occupation: occVal,
+          houseAddress: addrVal,
+          area: areaVal,
+          wardNo: wardVal,
+          unionMunicipality: unionVal,
+          upazila: upazilaVal,
+          district: districtVal,
+          sourceType: kind === 'pdf' ? 'ocr_pdf' : 'excel',
+          ocrConfidence: Number(raw.confidence || 95),
+          verificationStatus: 'verified',
+          verifiedByUserId: req.authUser!.id,
+          searchText: buildSearchText([
+            serialNo,
+            voterNo,
+            voterNameBn,
+            nameEnVal,
+            fatherVal,
+            motherVal,
+            addrVal,
+            areaVal,
+            wardVal,
+            unionVal,
+            upazilaVal,
+            districtVal,
+          ]),
+        });
+      }
+
+      const existingVoterNos = new Set<string>();
+      const allVoterNos = candidatePayloads.map((p) => p.voterNo);
+      for (let i = 0; i < allVoterNos.length; i += 500) {
+        const found = await db
+          .select({ voterNo: voters.voterNo })
+          .from(voters)
+          .where(inArray(voters.voterNo, allVoterNos.slice(i, i + 500)));
+        found.forEach((f) => existingVoterNos.add(f.voterNo));
+      }
+
+      const toInsert = candidatePayloads.filter((p) => !existingVoterNos.has(p.voterNo));
+      for (let i = 0; i < toInsert.length; i += 250) {
+        const slice = toInsert.slice(i, i + 250);
+        await db.insert(voters).values(slice);
+        insertedRows += slice.length;
+      }
+    }
+
+    const [{ total }] = await db
+      .select({ total: count() })
+      .from(voters)
+      .where(eq(voters.datasetId, datasetId));
+
+    await db
+      .update(datasets)
+      .set({ recordCount: Number(total) })
+      .where(eq(datasets.id, datasetId));
+
+    if (isFinalChunk && kind === 'pdf') {
+      const existingJobs = await db
+        .select()
+        .from(ocrJobs)
+        .where(eq(ocrJobs.datasetId, datasetId))
+        .limit(1);
+
+      if (!existingJobs[0]) {
+        await db.insert(ocrJobs).values({
+          fileName,
+          datasetId,
+          totalPages,
+          processedPages: totalPages,
+          extractedCount: Number(total),
+          verifiedCount: Number(total),
+          status: 'completed',
+          uploadedByUserId: req.authUser!.id,
+        });
+      }
+    } else if (isFinalChunk && kind === 'spreadsheet') {
+      const existingBatches = await db
+        .select()
+        .from(importBatches)
+        .where(eq(importBatches.datasetId, datasetId))
+        .limit(1);
+
+      if (!existingBatches[0]) {
+        const ext = fileName.split('.').pop()?.toLowerCase() || 'xlsx';
+        await db.insert(importBatches).values({
+          datasetId,
+          fileName,
+          format: ext === 'xlsx' || ext === 'xls' ? 'excel' : ext,
+          totalRows: Number(total),
+          insertedRows: Number(total),
+          duplicateRows: 0,
+          errorRows: 0,
+          status: 'completed',
+          importedByUserId: req.authUser!.id,
+        });
+      }
+    }
+
+    res.json({ datasetId, insertedRows, totalInDataset: Number(total) });
+  } catch (error) {
+    console.error('Cloud file hydrate failed:', error);
+    res.status(500).json({ error: 'Failed to hydrate cloud file records.' });
+  }
+});
+
 // ==================== BOOKMARKS & SEARCH HISTORY ====================
 
 app.get('/api/bookmark-groups', requireAuth, async (req: AuthRequest, res) => {

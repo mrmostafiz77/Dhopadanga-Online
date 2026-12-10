@@ -44,6 +44,7 @@ import { auth, logOutFirebase } from './lib/firebase.ts';
 import {
   clearBackgroundJobsOnLogout,
   setBackgroundJobsOnDataMutated,
+  syncCloudFilesOnStartup,
   useBackgroundJobs,
 } from './lib/background-jobs.ts';
 import {
@@ -179,6 +180,9 @@ export default function App() {
   useEffect(() => {
     if (user) {
       refreshBookmarks();
+      if (isOnline) {
+        void syncCloudFilesOnStartup();
+      }
     }
   }, [user, isOnline]);
 

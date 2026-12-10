@@ -26,9 +26,15 @@ export interface AuthRequest extends Request {
   deviceId?: string;
 }
 
-const ADMIN_EMAIL = (process.env['ADMIN_EMAIL'] || 'developer.mostafiz77@gmail.com')
-  .trim()
-  .toLowerCase();
+const ADMIN_EMAILS = new Set(
+  [
+    process.env['ADMIN_EMAIL'] || '',
+    'developer.mostafiz77@gmail.com',
+    'developer.mostafiz2.0@gmail.com',
+  ]
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
 
 export async function resolveOrProvisionFirebaseUser(
   uid: string,
@@ -81,7 +87,7 @@ export async function resolveOrProvisionFirebaseUser(
     };
   }
 
-  // Check if any admin exists yet or if this email matches ADMIN_EMAIL
+  // Check if any admin exists yet or if this email matches an authorized admin email
   const anyAdmin = await db
     .select({ id: users.id })
     .from(users)
@@ -89,7 +95,7 @@ export async function resolveOrProvisionFirebaseUser(
     .limit(1);
 
   const shouldBeAdmin =
-    !anyAdmin[0] || normalizedEmail === ADMIN_EMAIL;
+    !anyAdmin[0] || (emailVerified && ADMIN_EMAILS.has(normalizedEmail));
 
   const assignedRole = shouldBeAdmin ? 'admin' : 'viewer';
   const assignedPerms =

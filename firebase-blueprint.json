@@ -1,0 +1,217 @@
+{
+  "entities": {
+    "CloudFile": {
+      "title": "CloudFile",
+      "description": "Metadata for an uploaded PDF or spreadsheet file synced to Cloud Firestore for automatic multi-device visibility.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the cloud-synced file."
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user who uploaded/synced the file."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 260,
+          "description": "Original uploaded PDF, image, Excel, or CSV file name."
+        },
+        "datasetName": {
+          "type": "string",
+          "maxLength": 260,
+          "description": "Display dataset name for the file."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["pdf", "spreadsheet"],
+          "maxLength": 20,
+          "description": "Type of uploaded source file."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "MIME type of the source file."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Original file size in bytes."
+        },
+        "totalChunks": {
+          "type": "integer",
+          "description": "Number of binary base64 chunks stored in the chunks subcollection."
+        },
+        "chunkedFileStored": {
+          "type": "boolean",
+          "description": "Whether the original binary file chunks were stored in Firestore."
+        },
+        "totalPages": {
+          "type": "integer",
+          "description": "Total source PDF pages or spreadsheet batches."
+        },
+        "totalRecordPages": {
+          "type": "integer",
+          "description": "Total pages stored in the extracted voter records subcollection."
+        },
+        "extractedCount": {
+          "type": "integer",
+          "description": "Total number of extracted or imported voter records."
+        },
+        "district": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Administrative district name."
+        },
+        "upazila": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Administrative upazila name."
+        },
+        "unionMunicipality": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Administrative union or municipality name."
+        },
+        "wardNo": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Ward number."
+        },
+        "area": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Area or village name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["processing", "completed"],
+          "maxLength": 20,
+          "description": "Cloud sync completion state."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud file was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud file was last updated."
+        }
+      },
+      "required": [
+        "fileId",
+        "ownerUid",
+        "fileName",
+        "datasetName",
+        "kind",
+        "mimeType",
+        "sizeBytes",
+        "totalChunks",
+        "chunkedFileStored",
+        "totalPages",
+        "totalRecordPages",
+        "extractedCount",
+        "district",
+        "upazila",
+        "unionMunicipality",
+        "wardNo",
+        "area",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudFileChunk": {
+      "title": "CloudFileChunk",
+      "description": "Base64 binary chunk of an uploaded PDF or spreadsheet file stored under cloud_files.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "chunkIndex", "data", "createdAt"]
+    },
+    "CloudVoterPage": {
+      "title": "CloudVoterPage",
+      "description": "Batch of extracted or verified voter records for a single page or slice of a cloud-synced file.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageNumber": {
+          "type": "integer"
+        },
+        "voters": {
+          "type": "array",
+          "description": "Bounded list (max 60) of extracted voter record maps."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "pageNumber", "voters", "createdAt", "updatedAt"]
+    },
+    "AdminDoc": {
+      "title": "AdminDoc",
+      "description": "Trusted administrator marker document.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 20
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/cloud_files/{fileId}": {
+      "schema": { "$ref": "#/entities/CloudFile" },
+      "description": "Cloud-synced PDF and spreadsheet file metadata owned by authenticated users."
+    },
+    "/cloud_files/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CloudFileChunk" },
+      "description": "Original binary file chunks for cross-device download."
+    },
+    "/cloud_files/{fileId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/CloudVoterPage" },
+      "description": "Extracted OCR or imported voter records partitioned into bounded page documents."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminDoc" },
+      "description": "Read-only admin authorization markers."
+    }
+  }
+}

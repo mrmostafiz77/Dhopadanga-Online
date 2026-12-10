@@ -9,6 +9,18 @@ import type {
   OcrJobItem,
 } from '../types.ts';
 import { apiFetch } from './api.ts';
+import {
+  createCloudFileEntry,
+  draftsToCloudVoterRows,
+  fetchCloudFileVoterRows,
+  generateCloudFileId,
+  isCloudSyncAuthenticated,
+  listCloudFiles,
+  syncCompleteSpreadsheetToCloud,
+  uploadBlobChunksToCloud,
+  uploadRecordsAndCompleteCloudFile,
+  type CloudFileMeta,
+} from './cloud-sync.ts';
 import { parseSpreadsheetFile } from './export-utils.ts';
 import {
   listUploadedFilesMeta,
@@ -96,6 +108,9 @@ export interface BackgroundJobsState {
   importResult: ImportBatchInfo | null;
   importError: string;
   uploadedFiles: UploadedFileMeta[];
+  cloudFiles: CloudFileMeta[];
+  cloudSyncing: boolean;
+  cloudSyncError: string;
 }
 
 const DEFAULT_OCR_CONTEXT: OcrContextForm = {
@@ -148,6 +163,9 @@ function createInitialState(): BackgroundJobsState {
     importResult: null,
     importError: '',
     uploadedFiles: [],
+    cloudFiles: [],
+    cloudSyncing: false,
+    cloudSyncError: '',
   };
 }
 
@@ -167,6 +185,18 @@ let pendingRetrySession: {
   context: OcrContextForm;
   lang: AppLanguage;
 } | null = null;
+const hydratedCloudIds = new Set<string>();
+const cloudJobUploads = new Map<
+  number,
+  {
+    fileId: string;
+    datasetName: string;
+    totalPages: number;
+    chunkPromise: Promise<{ totalChunks: number; chunkedFileStored: boolean }>;
+  }
+>();
+let pendingImportFile: { localFileId: string; file: File } | null = null;
+let activeCloudSyncPromise: Promise<void> | null = null;
 
 function emitChange() {
   for (const listener of listeners) {
@@ -534,18 +564,22 @@ export function setOcrFeedback(opts: { error?: string; notice?: string }) {
 
 export async function loadJobsAndDatasets(): Promise<void> {
   try {
-    const [jobsRes, dsRes, uploadedFiles] = await Promise.all([
+    const [jobsRes, dsRes, uploadedFiles, cloudFiles] = await Promise.all([
       apiFetch<{ jobs: OcrJobItem[] }>('/api/ocr/jobs'),
       apiFetch<{ datasets: DatasetInfo[]; batches: ImportBatchInfo[] }>(
         '/api/datasets'
       ),
       listUploadedFilesMeta(),
+      isCloudSyncAuthenticated()
+        ? listCloudFiles().catch(() => state.cloudFiles)
+        : Promise.resolve(state.cloudFiles),
     ]);
     updateState({
       jobs: jobsRes.jobs,
       datasets: dsRes.datasets,
       batches: dsRes.batches,
       uploadedFiles,
+      cloudFiles,
     });
     if (!state.activeJob && !state.ocrProgress.running && jobsRes.jobs.length > 0) {
       await selectOcrJob(jobsRes.jobs[0].id);
@@ -555,6 +589,113 @@ export async function loadJobsAndDatasets(): Promise<void> {
       ocrError: err instanceof Error ? err.message : 'Failed to load data.',
     });
   }
+}
+
+export async function syncCloudFilesOnStartup(force = false): Promise<void> {
+  if (!isCloudSyncAuthenticated()) return;
+  if (activeCloudSyncPromise && !force) return activeCloudSyncPromise;
+
+  const task = (async () => {
+    updateState({ cloudSyncing: true, cloudSyncError: '' });
+    try {
+      const [cloudFiles, dsRes] = await Promise.all([
+        listCloudFiles(),
+        apiFetch<{ datasets: DatasetInfo[]; batches: ImportBatchInfo[] }>('/api/datasets'),
+      ]);
+
+      updateState({ cloudFiles });
+
+      const existingDatasets = dsRes.datasets || [];
+      let hydratedAny = false;
+
+      for (const cf of cloudFiles) {
+        if (cf.status !== 'completed') continue;
+        if (!force && hydratedCloudIds.has(cf.fileId)) continue;
+
+        const versionTag = `cloud:${cf.fileId.slice(0, 40)}`;
+        const alreadyPresent = existingDatasets.some(
+          (d) =>
+            d.version === versionTag ||
+            (cf.extractedCount > 0 &&
+              d.name === cf.datasetName &&
+              d.recordCount >= cf.extractedCount)
+        );
+
+        if (alreadyPresent) {
+          hydratedCloudIds.add(cf.fileId);
+          continue;
+        }
+
+        const rows = await fetchCloudFileVoterRows(cf);
+        let targetDatasetId = 0;
+        const CHUNK = 500;
+        if (rows.length === 0) {
+          await apiFetch<{ datasetId: number }>('/api/cloud/hydrate-file', {
+            method: 'POST',
+            body: JSON.stringify({
+              cloudFileId: cf.fileId,
+              fileName: cf.fileName,
+              datasetName: cf.datasetName,
+              kind: cf.kind,
+              totalPages: cf.totalPages,
+              district: cf.district,
+              upazila: cf.upazila,
+              unionMunicipality: cf.unionMunicipality,
+              wardNo: cf.wardNo,
+              area: cf.area,
+              isFinalChunk: true,
+              rows: [],
+            }),
+          });
+        } else {
+          for (let i = 0; i < rows.length; i += CHUNK) {
+            const slice = rows.slice(i, i + CHUNK);
+            const isFinalChunk = i + CHUNK >= rows.length;
+            const res = await apiFetch<{ datasetId: number }>('/api/cloud/hydrate-file', {
+              method: 'POST',
+              body: JSON.stringify({
+                cloudFileId: cf.fileId,
+                fileName: cf.fileName,
+                datasetName: cf.datasetName,
+                kind: cf.kind,
+                totalPages: cf.totalPages,
+                district: cf.district,
+                upazila: cf.upazila,
+                unionMunicipality: cf.unionMunicipality,
+                wardNo: cf.wardNo,
+                area: cf.area,
+                ...(targetDatasetId > 0 ? { datasetId: targetDatasetId } : {}),
+                isFinalChunk,
+                rows: slice,
+              }),
+            });
+            if (!targetDatasetId && res.datasetId) {
+              targetDatasetId = res.datasetId;
+            }
+          }
+        }
+
+        hydratedCloudIds.add(cf.fileId);
+        hydratedAny = true;
+      }
+
+      if (hydratedAny) {
+        await loadJobsAndDatasets();
+        notifyDataMutated();
+      }
+    } catch (err) {
+      updateState({
+        cloudSyncError:
+          err instanceof Error ? err.message : 'Cloud sync failed.',
+      });
+    } finally {
+      updateState({ cloudSyncing: false });
+      activeCloudSyncPromise = null;
+    }
+  })();
+
+  activeCloudSyncPromise = task;
+  return task;
 }
 
 export async function selectOcrJob(jobId: number): Promise<void> {
@@ -582,6 +723,49 @@ export async function selectOcrJob(jobId: number): Promise<void> {
       completedPageNumbers?: number[];
     }>(`/api/ocr/jobs/${jobId}/drafts`);
 
+    let loadedDrafts = Array.isArray(res?.drafts) ? res.drafts : [];
+    if (loadedDrafts.length === 0 && res?.job) {
+      const matchedCloud = state.cloudFiles.find(
+        (cf) =>
+          cf.kind === 'pdf' &&
+          (cf.fileName === res.job.fileName ||
+            state.datasets.some(
+              (ds) =>
+                ds.id === res.job.datasetId &&
+                ds.version === `cloud:${cf.fileId.slice(0, 40)}`
+            ))
+      );
+      if (matchedCloud) {
+        const cloudRows = await fetchCloudFileVoterRows(matchedCloud).catch(() => []);
+        loadedDrafts = cloudRows.map((r, idx) => ({
+          id: idx + 1,
+          jobId,
+          pageNumber: r.pageNumber,
+          serialNo: r.serialNo,
+          voterNo: r.voterNo,
+          voterNameBn: r.voterNameBn,
+          voterNameEn: r.voterNameEn || null,
+          fatherName: r.fatherName || null,
+          motherName: r.motherName || null,
+          parentsStatus: r.parentsStatus || 'both_alive',
+          dateOfBirth: r.dateOfBirth || null,
+          gender: r.gender || 'male',
+          occupation: r.occupation || null,
+          houseAddress: r.houseAddress || null,
+          area: r.area || null,
+          wardNo: r.wardNo || null,
+          unionMunicipality: r.unionMunicipality || null,
+          upazila: r.upazila || null,
+          district: r.district || null,
+          confidence: r.confidence,
+          hasWarning: r.hasWarning,
+          warningReason: r.warningReason || null,
+          reviewStatus: r.reviewStatus || 'approved',
+          committedVoterId: idx + 1,
+        }));
+      }
+    }
+
     updateState((prev) => {
       // Preserve freshly rendered previews/task count if we are looking at the live running job
       const keepTasks =
@@ -592,7 +776,7 @@ export async function selectOcrJob(jobId: number): Promise<void> {
       return {
         ...prev,
         activeJob: res?.job ?? prev.activeJob,
-        drafts: Array.isArray(res?.drafts) ? res.drafts : [],
+        drafts: loadedDrafts,
         completedPageNumbers: Array.from(
           new Set([...(keepTasks ? prev.completedPageNumbers : []), ...incomingCompleted])
         ).sort((a, b) => a - b),
@@ -951,6 +1135,79 @@ async function runPageExtractionLoop(opts: {
     // Keep drafts ready for manual commit if auto-commit hit a temporary glitch
   }
 
+  let cloudSyncedOk = false;
+  if (isCloudSyncAuthenticated()) {
+    updateState((prev) => ({
+      ...prev,
+      ocrProgress: {
+        ...prev.ocrProgress,
+        statusText:
+          lang === 'bn'
+            ? 'ক্লাউডে ফাইল ও সব ভোটার তথ্য সংরক্ষণ হচ্ছে (অন্য মোবাইলে সিঙ্কের জন্য)...'
+            : 'Saving file & records to Cloud for automatic mobile sync...',
+      },
+    }));
+
+    try {
+      const draftsRes = await apiFetch<{
+        drafts?: OcrDraftItem[];
+      }>(`/api/ocr/jobs/${jobId}/drafts`);
+      const finalDrafts = Array.isArray(draftsRes?.drafts)
+        ? draftsRes.drafts
+        : state.drafts;
+
+      let uploadMeta = cloudJobUploads.get(jobId);
+      if (!uploadMeta) {
+        const fallbackId = generateCloudFileId('pdf');
+        const dsName = context.datasetName || fileName.replace(/\.[^.]+$/, '');
+        await createCloudFileEntry({
+          fileId: fallbackId,
+          fileName,
+          datasetName: dsName,
+          kind: 'pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 0,
+          totalPages: allPages.length,
+          district: context.district,
+          upazila: context.upazila,
+          unionMunicipality: context.unionMunicipality,
+          wardNo: context.wardNo,
+          area: context.area,
+        });
+        uploadMeta = {
+          fileId: fallbackId,
+          datasetName: dsName,
+          totalPages: allPages.length,
+          chunkPromise: Promise.resolve({
+            totalChunks: 0,
+            chunkedFileStored: false,
+          }),
+        };
+      }
+
+      const chunkResult = await uploadMeta.chunkPromise.catch(() => ({
+        totalChunks: 0,
+        chunkedFileStored: false,
+      }));
+      await uploadRecordsAndCompleteCloudFile({
+        fileId: uploadMeta.fileId,
+        datasetName: uploadMeta.datasetName,
+        totalPages: uploadMeta.totalPages,
+        totalChunks: chunkResult.totalChunks,
+        chunkedFileStored: chunkResult.chunkedFileStored,
+        rows: draftsToCloudVoterRows(finalDrafts),
+      });
+      hydratedCloudIds.add(uploadMeta.fileId);
+      cloudJobUploads.delete(jobId);
+      cloudSyncedOk = true;
+    } catch (err) {
+      updateState({
+        cloudSyncError:
+          err instanceof Error ? err.message : 'Cloud sync failed.',
+      });
+    }
+  }
+
   if (myGen !== runGeneration) return;
 
   updateState({
@@ -958,8 +1215,8 @@ async function runPageExtractionLoop(opts: {
     ocrError: '',
     ocrNotice: autoSavedOk
       ? lang === 'bn'
-        ? `পিডিএফ (${fileName}) থেকে সম্পূর্ণ ${toDisplayDigits(allPages.length, lang)}টি পৃষ্ঠা এক্সট্রাক্ট, স্বয়ংক্রিয়ভাবে যাচাই ও ডেটাবেসে সংরক্ষণ হয়েছে (${toDisplayDigits(autoCommitted, lang)}টি নতুন রেকর্ড সংরক্ষিত, ${toDisplayDigits(autoDuplicates, lang)}টি ডুপ্লিকেট বাদ)।`
-        : `Completed ${allPages.length} pages of ${fileName}: auto-verified and saved ${autoCommitted} new records to database (${autoDuplicates} duplicates skipped).`
+        ? `পিডিএফ (${fileName}) থেকে সম্পূর্ণ ${toDisplayDigits(allPages.length, lang)}টি পৃষ্ঠা এক্সট্রাক্ট, স্বয়ংক্রিয়ভাবে যাচাই ও ডেটাবেসে সংরক্ষণ হয়েছে (${toDisplayDigits(autoCommitted, lang)}টি নতুন রেকর্ড সংরক্ষিত${cloudSyncedOk ? ' ও ক্লাউডে সিঙ্ক সম্পন্ন' : ''}, ${toDisplayDigits(autoDuplicates, lang)}টি ডুপ্লিকেট বাদ)।`
+        : `Completed ${allPages.length} pages of ${fileName}: auto-verified and saved ${autoCommitted} new records${cloudSyncedOk ? ' & synced to cloud' : ''} (${autoDuplicates} duplicates skipped).`
       : lang === 'bn'
         ? `পিডিএফ (${fileName}) থেকে সম্পূর্ণ ${toDisplayDigits(allPages.length, lang)}টি পৃষ্ঠার বাংলা তথ্য এক্সট্রাকশন সম্পন্ন হয়েছে। নিচে যাচাই ও সংরক্ষণ করুন।`
         : `Completed full extraction for all ${allPages.length} pages of ${fileName}. Review and commit to database.`,
@@ -1147,9 +1404,15 @@ export async function startPdfOrImageUpload(
       jobs: [created.job, ...prev.jobs.filter((j) => j.id !== created.job.id)],
     }));
 
+    const cloudFileId = isCloudSyncAuthenticated()
+      ? generateCloudFileId('pdf')
+      : null;
+    const datasetLabel =
+      contextSnapshot.datasetName || firstFile.name.replace(/\.[^.]+$/, '');
+
     // Preserve the original uploaded PDF/image file locally so the user can always access/download it
     void saveUploadedFileBlob({
-      id: `pdf_${created.job.id}`,
+      id: cloudFileId || `pdf_${created.job.id}`,
       kind: 'pdf',
       fileName: firstFile.name,
       mimeType: firstFile.type || (isPdf ? 'application/pdf' : 'image/jpeg'),
@@ -1162,6 +1425,36 @@ export async function startPdfOrImageUpload(
       const uploadedFiles = await listUploadedFilesMeta();
       updateState({ uploadedFiles });
     });
+
+    if (cloudFileId) {
+      const chunkPromise = createCloudFileEntry({
+        fileId: cloudFileId,
+        fileName: firstFile.name,
+        datasetName: datasetLabel,
+        kind: 'pdf',
+        mimeType: firstFile.type || (isPdf ? 'application/pdf' : 'image/jpeg'),
+        sizeBytes: firstFile.size,
+        totalPages: pageTasks.length,
+        district: contextSnapshot.district,
+        upazila: contextSnapshot.upazila,
+        unionMunicipality: contextSnapshot.unionMunicipality,
+        wardNo: contextSnapshot.wardNo,
+        area: contextSnapshot.area,
+      })
+        .then((createdInCloud) =>
+          createdInCloud
+            ? uploadBlobChunksToCloud(cloudFileId, firstFile)
+            : { totalChunks: 0, chunkedFileStored: false }
+        )
+        .catch(() => ({ totalChunks: 0, chunkedFileStored: false }));
+
+      cloudJobUploads.set(created.job.id, {
+        fileId: cloudFileId,
+        datasetName: datasetLabel,
+        totalPages: pageTasks.length,
+        chunkPromise,
+      });
+    }
 
     await runPageExtractionLoop({
       jobId: created.job.id,
@@ -1335,7 +1628,10 @@ export async function selectSpreadsheetForImport(
       );
     }
     const ext = file.name.split('.').pop()?.toLowerCase() || 'csv';
-    const localFileId = `import_${Date.now()}`;
+    const localFileId = isCloudSyncAuthenticated()
+      ? generateCloudFileId('sheet')
+      : `import_${Date.now()}`;
+    pendingImportFile = { localFileId, file };
 
     await saveUploadedFileBlob({
       id: localFileId,
@@ -1497,6 +1793,39 @@ export async function startSpreadsheetImportJob(
       });
     }
 
+    const importFileObj =
+      pendingImportFile &&
+      (!localFileId || pendingImportFile.localFileId === localFileId)
+        ? pendingImportFile
+        : null;
+    if (importFileObj && isCloudSyncAuthenticated()) {
+      updateState((prev) => ({
+        ...prev,
+        importProgress: {
+          ...prev.importProgress,
+          statusText:
+            lang === 'bn'
+              ? 'ক্লাউডে ফাইল ও রেকর্ড সংরক্ষণ হচ্ছে...'
+              : 'Syncing spreadsheet & records to Cloud...',
+        },
+      }));
+      try {
+        await syncCompleteSpreadsheetToCloud({
+          fileId: importFileObj.localFileId,
+          file: importFileObj.file,
+          datasetName,
+          rows: rowsSnapshot,
+        });
+        hydratedCloudIds.add(importFileObj.localFileId);
+      } catch (err) {
+        updateState({
+          cloudSyncError:
+            err instanceof Error ? err.message : 'Cloud spreadsheet sync failed.',
+        });
+      }
+    }
+    pendingImportFile = null;
+
     updateState({
       previewRows: [],
       importResult: lastBatch
@@ -1541,6 +1870,10 @@ export async function clearBackgroundJobsOnLogout(): Promise<void> {
   runGeneration += 1;
   pendingRetrySession = null;
   pageTasksMap = {};
+  pendingImportFile = null;
+  cloudJobUploads.clear();
+  hydratedCloudIds.clear();
+  activeCloudSyncPromise = null;
   await cleanupActivePdfResource();
   state = createInitialState();
   emitChange();

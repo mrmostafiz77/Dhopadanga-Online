@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Cloud,
   AlertTriangle,
   CheckCircle2,
   ChevronLeft,
@@ -28,10 +29,16 @@ import {
   setOcrFeedback,
   startPdfOrImageUpload,
   startSpreadsheetImportJob,
+  syncCloudFilesOnStartup,
   updateOcrDraft,
   useBackgroundJobs,
   verifyAllOcrDrafts,
 } from '../lib/background-jobs.ts';
+import {
+  downloadCloudFile,
+  isCloudSyncAuthenticated,
+  type CloudFileMeta,
+} from '../lib/cloud-sync.ts';
 import { exportVotersToExcel } from '../lib/export-utils.ts';
 import { getUploadedFileBlob } from '../lib/offline-db.ts';
 import type {
@@ -298,19 +305,50 @@ export const DataAndOcrView: React.FC<{
   const [verifyingAll, setVerifyingAll] = useState(false);
   const [localError, setLocalError] = useState('');
 
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
+  const cloudAuthReady = isCloudSyncAuthenticated();
+
   useEffect(() => {
     void loadJobsAndDatasets();
+    if (isCloudSyncAuthenticated()) {
+      void syncCloudFilesOnStartup();
+    }
   }, []);
 
   const handleDownloadPreservedFile = async (fileId: string) => {
-    const entry = await getUploadedFileBlob(fileId);
-    if (!entry) return;
-    const url = URL.createObjectURL(entry.blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = entry.fileName;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setDownloadingFileId(fileId);
+    try {
+      const entry = await getUploadedFileBlob(fileId);
+      if (entry) {
+        const url = URL.createObjectURL(entry.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = entry.fileName;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+      }
+      const cf = bg.cloudFiles.find((c) => c.fileId === fileId);
+      if (cf) {
+        await downloadCloudFile(cf);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setDownloadingFileId(null);
+    }
+  };
+
+  const handleDownloadCloudEntry = async (cf: CloudFileMeta) => {
+    setDownloadingFileId(cf.fileId);
+    setLocalError('');
+    try {
+      await downloadCloudFile(cf);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Cloud download failed.');
+    } finally {
+      setDownloadingFileId(null);
+    }
   };
 
   const handlePdfOrImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -711,18 +749,64 @@ export const DataAndOcrView: React.FC<{
             )}
           </div>
 
-          {/* Preserved Uploaded Files & Recent OCR Jobs */}
-          {(bg.jobs.length > 0 || bg.uploadedFiles.length > 0) && (
+          {/* Preserved Uploaded Files & Cloud Synced OCR Jobs */}
+          {(bg.jobs.length > 0 || bg.uploadedFiles.length > 0 || bg.cloudFiles.length > 0) && (
             <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 space-y-3">
-              <p className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                {lang === 'bn'
-                  ? 'আপলোডকৃত ফাইলসমূহ (সংরক্ষিত PDF ও এক্সেল):'
-                  : 'Uploaded Files (Preserved PDF & Excel):'}
-              </p>
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                {bg.jobs.slice(0, 15).map((job) => {
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <Cloud className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'আপলোডকৃত ফাইলসমূহ (ক্লাউডে সংরক্ষিত — সব মোবাইলে অটোমেটিক দেখা যাবে):'
+                      : 'Uploaded Files (Synced to Cloud — Automatically Available Across Devices):'}
+                  </span>
+                </p>
+                {cloudAuthReady && (
+                  <button
+                    type="button"
+                    disabled={bg.cloudSyncing}
+                    onClick={() => void syncCloudFilesOnStartup(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${bg.cloudSyncing ? 'animate-spin' : ''}`} />
+                    <span>
+                      {bg.cloudSyncing
+                        ? lang === 'bn'
+                          ? 'সিঙ্ক হচ্ছে...'
+                          : 'Syncing...'
+                        : lang === 'bn'
+                          ? 'ক্লাউড সিঙ্ক'
+                          : 'Sync Cloud'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {!cloudAuthReady && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                  {lang === 'bn'
+                    ? 'অন্য মোবাইলে ফাইল অটোমেটিক পেতে লগইন স্ক্রিনে Google দিয়ে সাইন-ইন করুন।'
+                    : 'Sign in with Google on the login screen to automatically sync files across mobile devices.'}
+                </p>
+              )}
+
+              {bg.cloudSyncError && (
+                <p className="text-[11px] text-red-600 dark:text-red-400">
+                  {bg.cloudSyncError}
+                </p>
+              )}
+
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {bg.jobs.slice(0, 20).map((job) => {
                   const preserved = bg.uploadedFiles.find(
-                    (f) => f.jobId === job.id || f.id === `pdf_${job.id}`
+                    (f) => f.jobId === job.id || f.fileName === job.fileName
+                  );
+                  const matchingDataset = bg.datasets.find((d) => d.id === job.datasetId);
+                  const matchingCloud = bg.cloudFiles.find(
+                    (cf) =>
+                      cf.kind === 'pdf' &&
+                      (matchingDataset?.version === `cloud:${cf.fileId.slice(0, 40)}` ||
+                        cf.fileName === job.fileName)
                   );
                   return (
                     <div
@@ -745,28 +829,51 @@ export const DataAndOcrView: React.FC<{
                         <p className="font-semibold text-slate-900 dark:text-white break-all">
                           {job.fileName}
                         </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5">
-                          {toDisplayDigits(job.extractedCount, lang)}{' '}
-                          {lang === 'bn' ? 'টি রেকর্ড' : 'rows'} ·{' '}
-                          {job.status === 'completed'
-                            ? lang === 'bn'
-                              ? 'যাচাইকৃত ও ডেটাবেসে সংরক্ষিত'
-                              : 'Verified & Saved'
-                            : job.status}
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <span>
+                            {toDisplayDigits(job.extractedCount, lang)}{' '}
+                            {lang === 'bn' ? 'টি রেকর্ড' : 'rows'} ·{' '}
+                            {job.status === 'completed'
+                              ? lang === 'bn'
+                                ? 'যাচাইকৃত ও ডেটাবেসে সংরক্ষিত'
+                                : 'Verified & Saved'
+                              : job.status}
+                          </span>
+                          {matchingCloud && (
+                            <span className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-300 font-semibold">
+                              · <Cloud className="h-3 w-3" />{' '}
+                              {lang === 'bn' ? 'ক্লাউডে সংরক্ষিত' : 'In Cloud'}
+                            </span>
+                          )}
                         </p>
                       </button>
 
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        {preserved && (
+                        {(preserved || matchingCloud) && (
                           <button
                             type="button"
-                            onClick={() =>
-                              void handleDownloadPreservedFile(preserved.id)
+                            disabled={
+                              downloadingFileId === (preserved?.id || matchingCloud?.fileId)
                             }
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
+                            onClick={() =>
+                              matchingCloud
+                                ? void handleDownloadCloudEntry(matchingCloud)
+                                : preserved
+                                  ? void handleDownloadPreservedFile(preserved.id)
+                                  : undefined
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
                           >
                             <Download className="h-3 w-3" />
-                            <span>{lang === 'bn' ? 'ফাইল' : 'File'}</span>
+                            <span>
+                              {downloadingFileId === (preserved?.id || matchingCloud?.fileId)
+                                ? lang === 'bn'
+                                  ? 'ডাউনলোড...'
+                                  : 'Downloading...'
+                                : lang === 'bn'
+                                  ? 'ফাইল'
+                                  : 'File'}
+                            </span>
                           </button>
                         )}
                         {job.datasetId && onOpenDatasetRecords && (
@@ -784,6 +891,47 @@ export const DataAndOcrView: React.FC<{
                     </div>
                   );
                 })}
+
+                {bg.cloudFiles
+                  .filter(
+                    (cf) =>
+                      cf.kind === 'pdf' &&
+                      !bg.jobs.some((j) => j.fileName === cf.fileName)
+                  )
+                  .map((cf) => (
+                    <div
+                      key={`cloud-${cf.fileId}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/40 p-2.5 text-xs dark:border-blue-900 dark:bg-blue-950/20"
+                    >
+                      <div className="text-left min-w-0 flex-1">
+                        <p className="font-semibold text-slate-900 dark:text-white break-all">
+                          {cf.fileName}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <span>
+                            {toDisplayDigits(cf.extractedCount, lang)}{' '}
+                            {lang === 'bn' ? 'টি রেকর্ড' : 'rows'}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-300 font-semibold">
+                            · <Cloud className="h-3 w-3" />{' '}
+                            {lang === 'bn' ? 'ক্লাউডে সংরক্ষিত' : 'In Cloud'}
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={downloadingFileId === cf.fileId}
+                          onClick={() => void handleDownloadCloudEntry(cf)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>{lang === 'bn' ? 'ফাইল' : 'File'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
               </div>
             </div>
           )}
@@ -1166,13 +1314,19 @@ export const DataAndOcrView: React.FC<{
           <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
             <h3 className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-2">
               {lang === 'bn'
-                ? 'আপলোডকৃত ফাইল ও ইমপোর্ট ইতিহাস (সংরক্ষিত):'
-                : 'Uploaded Files & Import History:'}
+                ? 'আপলোডকৃত ফাইল ও ইমপোর্ট ইতিহাস (ক্লাউড ও লোকাল):'
+                : 'Uploaded Files & Import History (Cloud & Local):'}
             </h3>
             <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {bg.batches.map((b) => {
                 const preserved = bg.uploadedFiles.find(
                   (f) => f.batchId === b.id || f.fileName === b.fileName
+                );
+                const matchingDataset = bg.datasets.find((d) => d.id === b.datasetId);
+                const matchingCloud = bg.cloudFiles.find(
+                  (cf) =>
+                    matchingDataset?.version === `cloud:${cf.fileId.slice(0, 40)}` ||
+                    cf.fileName === b.fileName
                 );
                 return (
                   <div
@@ -1182,18 +1336,31 @@ export const DataAndOcrView: React.FC<{
                     <div className="min-w-0 flex-1">
                       <span className="font-semibold break-all">{b.fileName}</span>{' '}
                       <span className="text-slate-500">({b.format})</span>
+                      {matchingCloud && (
+                        <span className="ml-1.5 inline-flex items-center gap-1 text-[11px] text-blue-700 dark:text-blue-300 font-semibold">
+                          · <Cloud className="h-3 w-3" />{' '}
+                          {lang === 'bn' ? 'ক্লাউড' : 'Cloud'}
+                        </span>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <span className="font-mono-tabular text-slate-600 dark:text-slate-300">
                         +{b.insertedRows} / dup {b.duplicateRows} / err {b.errorRows}
                       </span>
-                      {preserved && (
+                      {(preserved || matchingCloud) && (
                         <button
                           type="button"
-                          onClick={() =>
-                            void handleDownloadPreservedFile(preserved.id)
+                          disabled={
+                            downloadingFileId === (preserved?.id || matchingCloud?.fileId)
                           }
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
+                          onClick={() =>
+                            matchingCloud
+                              ? void handleDownloadCloudEntry(matchingCloud)
+                              : preserved
+                                ? void handleDownloadPreservedFile(preserved.id)
+                                : undefined
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
                         >
                           <Download className="h-3 w-3" />
                           <span>{lang === 'bn' ? 'ফাইল' : 'File'}</span>

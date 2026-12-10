@@ -1,0 +1,302 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES & IDENTITY ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'developer.mostafiz2.0@gmail.com' ||
+        request.auth.token.email == 'developer.mostafiz77@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function parentCloudFile(fileId) {
+      return get(/databases/$(database)/documents/cloud_files/$(fileId));
+    }
+
+    function parentCloudFileExists(fileId) {
+      return exists(/databases/$(database)/documents/cloud_files/$(fileId));
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidCloudFile(data) {
+      return data.keys().hasAll([
+        'fileId',
+        'ownerUid',
+        'fileName',
+        'datasetName',
+        'kind',
+        'mimeType',
+        'sizeBytes',
+        'totalChunks',
+        'chunkedFileStored',
+        'totalPages',
+        'totalRecordPages',
+        'extractedCount',
+        'district',
+        'upazila',
+        'unionMunicipality',
+        'wardNo',
+        'area',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'fileId',
+        'ownerUid',
+        'fileName',
+        'datasetName',
+        'kind',
+        'mimeType',
+        'sizeBytes',
+        'totalChunks',
+        'chunkedFileStored',
+        'totalPages',
+        'totalRecordPages',
+        'extractedCount',
+        'district',
+        'upazila',
+        'unionMunicipality',
+        'wardNo',
+        'area',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.fileId) &&
+      isValidId(data.ownerUid) &&
+      data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 260 &&
+      data.datasetName is string && data.datasetName.size() <= 260 &&
+      data.kind in ['pdf', 'spreadsheet'] &&
+      data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+      data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 500000000 &&
+      data.totalChunks is int && data.totalChunks >= 0 && data.totalChunks <= 40 &&
+      data.chunkedFileStored is bool &&
+      data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 5000 &&
+      data.totalRecordPages is int && data.totalRecordPages >= 0 && data.totalRecordPages <= 5000 &&
+      data.extractedCount is int && data.extractedCount >= 0 && data.extractedCount <= 500000 &&
+      data.district is string && data.district.size() <= 120 &&
+      data.upazila is string && data.upazila.size() <= 120 &&
+      data.unionMunicipality is string && data.unionMunicipality.size() <= 120 &&
+      data.wardNo is string && data.wardNo.size() <= 40 &&
+      data.area is string && data.area.size() <= 120 &&
+      data.status in ['processing', 'completed'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidCloudChunk(data) {
+      return data.keys().hasAll(['ownerUid', 'chunkIndex', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['ownerUid', 'chunkIndex', 'data', 'createdAt']) &&
+        isValidId(data.ownerUid) &&
+        data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 40 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 800000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCloudPage(data) {
+      return data.keys().hasAll(['ownerUid', 'pageNumber', 'voters', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'pageNumber', 'voters', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        data.pageNumber is int && data.pageNumber >= 1 && data.pageNumber <= 5000 &&
+        data.voters is list && data.voters.size() >= 0 && data.voters.size() <= 60 &&
+        (
+          data.voters.size() == 0 ||
+          (
+            data.voters[0] is map &&
+            data.voters[0].keys().hasOnly([
+              'pageNumber',
+              'serialNo',
+              'voterNo',
+              'voterNameBn',
+              'voterNameEn',
+              'fatherName',
+              'motherName',
+              'parentsStatus',
+              'dateOfBirth',
+              'gender',
+              'occupation',
+              'houseAddress',
+              'area',
+              'wardNo',
+              'unionMunicipality',
+              'upazila',
+              'district',
+              'confidence',
+              'hasWarning',
+              'warningReason',
+              'reviewStatus'
+            ])
+          )
+        ) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTION RULES ====================
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list: if false;
+      allow write: if false;
+    }
+
+    match /cloud_files/{fileId} {
+      allow get: if isSignedIn() && isValidId(fileId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isEmailVerified() &&
+        isValidId(fileId) &&
+        isValidCloudFile(incoming()) &&
+        incoming().fileId == fileId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(fileId) &&
+        isValidCloudFile(incoming()) &&
+        incoming().fileId == existing().fileId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().kind == existing().kind &&
+        incoming().fileName == existing().fileName &&
+        incoming().mimeType == existing().mimeType &&
+        incoming().sizeBytes == existing().sizeBytes &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            existing().status != 'completed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'datasetName',
+              'totalChunks',
+              'chunkedFileStored',
+              'totalPages',
+              'totalRecordPages',
+              'extractedCount',
+              'status',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isEmailVerified() && isValidId(fileId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+
+      match /chunks/{chunkId} {
+        allow get: if isSignedIn() && isValidId(fileId) && isValidId(chunkId) &&
+          parentCloudFileExists(fileId) && (
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid || isAdmin()
+          );
+        allow list: if isSignedIn() && isValidId(fileId) && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            parentCloudFileExists(fileId) &&
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid
+          )
+        );
+        allow create: if isEmailVerified() &&
+          isValidId(fileId) &&
+          isValidId(chunkId) &&
+          isValidCloudChunk(incoming()) &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          parentCloudFileExists(fileId) &&
+          (
+            isAdmin() ||
+            (
+              parentCloudFile(fileId).data.ownerUid == request.auth.uid &&
+              parentCloudFile(fileId).data.status != 'completed'
+            )
+          );
+        allow update: if false;
+        allow delete: if isEmailVerified() && isValidId(fileId) && isValidId(chunkId) &&
+          parentCloudFileExists(fileId) && (
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid || isAdmin()
+          );
+      }
+
+      match /pages/{pageId} {
+        allow get: if isSignedIn() && isValidId(fileId) && isValidId(pageId) &&
+          parentCloudFileExists(fileId) && (
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid || isAdmin()
+          );
+        allow list: if isSignedIn() && isValidId(fileId) && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            parentCloudFileExists(fileId) &&
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid
+          )
+        );
+        allow create: if isEmailVerified() &&
+          isValidId(fileId) &&
+          isValidId(pageId) &&
+          isValidCloudPage(incoming()) &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentCloudFileExists(fileId) &&
+          (
+            isAdmin() ||
+            (
+              parentCloudFile(fileId).data.ownerUid == request.auth.uid &&
+              parentCloudFile(fileId).data.status != 'completed'
+            )
+          );
+        allow update: if isEmailVerified() &&
+          isValidId(fileId) &&
+          isValidId(pageId) &&
+          isValidCloudPage(incoming()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().pageNumber == existing().pageNumber &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          parentCloudFileExists(fileId) &&
+          (
+            isAdmin() ||
+            (
+              parentCloudFile(fileId).data.ownerUid == request.auth.uid &&
+              parentCloudFile(fileId).data.status != 'completed' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['voters', 'updatedAt'])
+            )
+          );
+        allow delete: if isEmailVerified() && isValidId(fileId) && isValidId(pageId) &&
+          parentCloudFileExists(fileId) && (
+            parentCloudFile(fileId).data.ownerUid == request.auth.uid || isAdmin()
+          );
+      }
+    }
+  }
+}
