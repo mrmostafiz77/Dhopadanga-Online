@@ -67,15 +67,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const canOcr = user.role === 'admin' || user.permissions.canImportOcr;
 
   useEffect(() => {
-    getValidOfflineVaultMeta(user.uid, getOrCreateDeviceId()).then(setVaultMeta);
+    let active = true;
+    getValidOfflineVaultMeta(user.uid, getOrCreateDeviceId()).then((meta) => {
+      if (active) setVaultMeta(meta);
+    });
     if (!isOnline) {
       setLoading(false);
-      return;
+      return () => {
+        active = false;
+      };
     }
+    setLoading(true);
+    setError('');
     apiFetch<DashboardSummary>('/api/dashboard/summary')
-      .then(setSummary)
-      .catch((err) => setError(err instanceof Error ? err.message : 'Load failed'))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (active) setSummary(res);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Load failed');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [isOnline, user.uid]);
 
   const totalGender =

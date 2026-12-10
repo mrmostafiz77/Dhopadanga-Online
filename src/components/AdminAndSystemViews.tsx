@@ -52,26 +52,35 @@ export const UserManagementView: React.FC<{
   });
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const loadAll = async () => {
+  const loadAll = async (isMounted?: () => boolean) => {
     try {
       const [uRes, dRes] = await Promise.all([
         apiFetch<{ users: AuthUser[] }>('/api/admin/users'),
         apiFetch<{ devices: DeviceSessionItem[] }>('/api/admin/devices'),
       ]);
+      if (isMounted && !isMounted()) return;
       setUsers(uRes.users);
       setDevices(dRes.devices);
     } catch (err) {
+      if (isMounted && !isMounted()) return;
       setError(err instanceof Error ? err.message : 'Failed to load admin data.');
     }
   };
 
   useEffect(() => {
-    loadAll();
+    let active = true;
+    loadAll(() => active);
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     setError('');
     setNotice('');
     try {
@@ -106,58 +115,76 @@ export const UserManagementView: React.FC<{
         canImportOcr: false,
       });
       setNotice(lang === 'bn' ? 'নতুন ব্যবহারকারী তৈরি হয়েছে।' : 'User created.');
-      loadAll();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Create user failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleToggleActive = async (u: AuthUser) => {
+    if (submitting) return;
+    setSubmitting(true);
     setError('');
     try {
       await apiFetch(`/api/admin/users/${u.id}`, {
         method: 'PATCH',
         body: JSON.stringify({ isActive: !u.isActive }),
       });
-      loadAll();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update status.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRoleChange = async (u: AuthUser, role: string) => {
+    if (submitting) return;
+    setSubmitting(true);
     setError('');
     try {
       await apiFetch(`/api/admin/users/${u.id}`, {
         method: 'PATCH',
         body: JSON.stringify({ role }),
       });
-      loadAll();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update role.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleDeleteUser = async (id: number) => {
+    if (submitting) return;
+    setSubmitting(true);
     setError('');
     try {
       await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' });
-      loadAll();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete user.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRevokeDevice = async (d: DeviceSessionItem) => {
+    if (submitting) return;
+    setSubmitting(true);
     setError('');
     try {
       await apiFetch(`/api/admin/devices/${d.id}/revoke`, {
         method: 'POST',
         body: JSON.stringify({ isRevoked: !d.isRevoked }),
       });
-      loadAll();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update device.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -275,9 +302,14 @@ export const UserManagementView: React.FC<{
           </div>
           <button
             type="submit"
-            className="rounded-xl bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 cursor-pointer"
+            disabled={submitting}
+            className="rounded-xl bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
           >
-            {lang === 'bn' ? 'ইউজার যোগ করুন' : 'Create User'}
+            {submitting
+              ? TRANSLATIONS[lang].common.loading
+              : lang === 'bn'
+                ? 'ইউজার যোগ করুন'
+                : 'Create User'}
           </button>
         </div>
       </form>
@@ -411,11 +443,17 @@ export const AuditLogsView: React.FC<{ lang: AppLanguage }> = ({ lang }) => {
   const [severity, setSeverity] = useState('all');
 
   useEffect(() => {
+    let active = true;
     apiFetch<{ logs: AuditLogItem[] }>(
       `/api/admin/audit-logs?severity=${severity}`
     )
-      .then((res) => setLogs(res.logs))
+      .then((res) => {
+        if (active) setLogs(res.logs);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [severity]);
 
   return (
@@ -709,17 +747,29 @@ export const OfflineStatusView: React.FC<{
   };
 
   useEffect(() => {
-    refreshLocalState();
+    let active = true;
+    Promise.all([
+      getValidOfflineVaultMeta(user.uid, getOrCreateDeviceId()),
+      getPendingOfflineChanges(),
+    ]).then(([meta, pending]) => {
+      if (!active) return;
+      setVaultMeta(meta);
+      setPendingCount(pending.length);
+    });
     if (isOnline) {
       apiFetch<{ datasets: DatasetInfo[] }>('/api/datasets')
         .then((res) => {
+          if (!active) return;
           const approved = res.datasets.filter((d) => d.isActive && d.offlineAllowed);
           setDatasets(approved);
           if (approved[0]) setSelectedDatasetId(approved[0].id);
         })
         .catch(() => {});
     }
-  }, [isOnline]);
+    return () => {
+      active = false;
+    };
+  }, [isOnline, user.uid]);
 
   const handleSyncNow = async () => {
     setSyncing(true);

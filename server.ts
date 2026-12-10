@@ -10,6 +10,7 @@ import {
   eq,
   ilike,
   inArray,
+  isNull,
   or,
   sql,
   type SQL,
@@ -776,15 +777,22 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       user.role === 'admin' || Boolean(user.permissions.canViewSensitive);
 
     if (q) {
-      const normalizedQ = escapeLikePattern(normalizeDigitsToEn(q).toLowerCase());
-      const escapedRawQ = escapeLikePattern(q);
-      conditions.push(
-        or(
-          ilike(voters.searchText, `%${normalizedQ}%`),
-          ilike(voters.voterNameBn, `%${escapedRawQ}%`),
-          ilike(voters.voterNameEn, `%${escapedRawQ}%`)
-        )!
-      );
+      const tokens = normalizeDigitsToEn(q)
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean);
+      const rawTokens = q.split(/\s+/).filter(Boolean);
+      for (let i = 0; i < tokens.length; i++) {
+        const tokEn = escapeLikePattern(tokens[i]);
+        const tokRaw = escapeLikePattern(rawTokens[i] ?? tokens[i]);
+        conditions.push(
+          or(
+            ilike(voters.searchText, `%${tokEn}%`),
+            ilike(voters.voterNameBn, `%${tokRaw}%`),
+            ilike(voters.voterNameEn, `%${tokRaw}%`)
+          )!
+        );
+      }
     }
 
     const addTextFilter = (col: AnyPgColumn, val: string) => {
@@ -792,7 +800,10 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       if (matchMode === 'exact') {
         conditions.push(eq(col, val));
       } else {
-        conditions.push(ilike(col, `%${escapeLikePattern(val)}%`));
+        const tokens = val.split(/\s+/).filter(Boolean);
+        for (const tok of tokens) {
+          conditions.push(ilike(col, `%${escapeLikePattern(tok)}%`));
+        }
       }
     };
 
@@ -817,34 +828,36 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
     };
 
     if (voterName) {
-      const escapedName = escapeLikePattern(voterName);
       if (matchMode === 'exact') {
         conditions.push(
           or(eq(voters.voterNameBn, voterName), eq(voters.voterNameEn, voterName))!
         );
       } else {
-        conditions.push(
-          or(
-            ilike(voters.voterNameBn, `%${escapedName}%`),
-            ilike(voters.voterNameEn, `%${escapedName}%`)
-          )!
-        );
+        const tokens = voterName.split(/\s+/).filter(Boolean);
+        for (const tok of tokens) {
+          const escapedTok = escapeLikePattern(tok);
+          conditions.push(
+            or(
+              ilike(voters.voterNameBn, `%${escapedTok}%`),
+              ilike(voters.voterNameEn, `%${escapedTok}%`)
+            )!
+          );
+        }
       }
     }
 
     if (voterNo) {
       const normVoter = normalizeDigitsToEn(voterNo).replace(/\s+/g, '');
-      // Prevent unrestricted partial enumeration of voter IDs by low-privilege roles unless exact match
-      if (!canSearchSensitive && normVoter.length < 6) {
-        res.status(403).json({
-          error: 'Enter at least 6 digits or request sensitive search clearance.',
-        });
-        return;
-      }
+      const bnVoter = toBanglaDigits(normVoter);
       if (matchMode === 'exact') {
-        conditions.push(eq(voters.voterNo, normVoter));
+        conditions.push(or(eq(voters.voterNo, normVoter), eq(voters.voterNo, bnVoter))!);
       } else {
-        conditions.push(ilike(voters.voterNo, `%${escapeLikePattern(normVoter)}%`));
+        conditions.push(
+          or(
+            ilike(voters.voterNo, `%${escapeLikePattern(normVoter)}%`),
+            ilike(voters.voterNo, `%${escapeLikePattern(bnVoter)}%`)
+          )!
+        );
       }
     }
 
@@ -886,7 +899,17 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       if (fatherName) addTextFilter(voters.fatherName, fatherName);
       if (motherName) addTextFilter(voters.motherName, motherName);
       if (dateOfBirth) {
-        addDigitAgnosticFilter(voters.dateOfBirth, dateOfBirth);
+        const enSlash = normalizeDigitsToEn(dateOfBirth).replace(/[.\-]/g, '/');
+        const enDash = enSlash.replace(/\//g, '-');
+        const bnSlash = toBanglaDigits(enSlash);
+        const variants = Array.from(new Set([enSlash, enDash, bnSlash, dateOfBirth]));
+        if (matchMode === 'exact') {
+          conditions.push(or(...variants.map((v) => eq(voters.dateOfBirth, v)))!);
+        } else {
+          conditions.push(
+            or(...variants.map((v) => ilike(voters.dateOfBirth, `%${escapeLikePattern(v)}%`)))!
+          );
+        }
       }
     }
 
@@ -1222,6 +1245,26 @@ app.post('/api/ocr/jobs', requireAuth, requirePermission('canImportOcr'), async 
   }
 });
 
+const completedOcrPagesByJob = new Map<number, Set<number>>();
+
+async function getCompletedPagesForJob(jobId: number): Promise<Set<number>> {
+  let set = completedOcrPagesByJob.get(jobId);
+  if (!set) {
+    set = new Set<number>();
+    completedOcrPagesByJob.set(jobId, set);
+  }
+  const pageRows = await db
+    .selectDistinct({ pageNumber: ocrDraftRecords.pageNumber })
+    .from(ocrDraftRecords)
+    .where(eq(ocrDraftRecords.jobId, jobId));
+  for (const row of pageRows) {
+    if (Number.isFinite(row.pageNumber) && row.pageNumber > 0) {
+      set.add(row.pageNumber);
+    }
+  }
+  return set;
+}
+
 app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const jobId = Number(req.params['jobId']);
@@ -1242,6 +1285,17 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
     }
 
     const extracted = await extractBengaliVotersFromImage(imageBase64, mimeType, context);
+
+    // Replace any prior uncommitted drafts for this (jobId, pageNumber) so retries stay idempotent
+    await db
+      .delete(ocrDraftRecords)
+      .where(
+        and(
+          eq(ocrDraftRecords.jobId, jobId),
+          eq(ocrDraftRecords.pageNumber, pageNumber),
+          isNull(ocrDraftRecords.committedVoterId)
+        )
+      );
 
     const insertedDrafts = extracted.voters.length
       ? await db
@@ -1275,18 +1329,34 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
           .returning()
       : [];
 
+    const completedSet = await getCompletedPagesForJob(jobId);
+    completedSet.add(pageNumber);
+
+    const [{ totalDrafts }] = await db
+      .select({ totalDrafts: count() })
+      .from(ocrDraftRecords)
+      .where(eq(ocrDraftRecords.jobId, jobId));
+
+    const processedPages = Math.min(job.totalPages, completedSet.size);
+    const nextStatus =
+      job.status === 'completed'
+        ? 'completed'
+        : processedPages >= job.totalPages
+          ? 'needs_review'
+          : 'processing';
+
     const [updatedJob] = await db
       .update(ocrJobs)
       .set({
-        processedPages: sql`LEAST(${ocrJobs.totalPages}, ${ocrJobs.processedPages} + 1)`,
-        extractedCount: sql`${ocrJobs.extractedCount} + ${insertedDrafts.length}`,
-        status: sql`CASE WHEN ${ocrJobs.processedPages} + 1 >= ${ocrJobs.totalPages} THEN 'needs_review' ELSE 'processing' END`,
+        processedPages,
+        extractedCount: Number(totalDrafts),
+        status: nextStatus,
         updatedAt: new Date(),
       })
       .where(eq(ocrJobs.id, jobId))
       .returning();
 
-    await writeAuditLog({
+    void writeAuditLog({
       userId: req.authUser!.id,
       actorEmail: req.authUser!.email,
       action: 'OCR_EXTRACT',
@@ -1300,6 +1370,7 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
       job: updatedJob,
       detectedHeader: extracted.detectedHeader,
       drafts: insertedDrafts,
+      completedPageNumbers: Array.from(completedSet).sort((a, b) => a - b),
     });
   } catch (error) {
     if (error instanceof GeminiOcrError) {
@@ -1320,6 +1391,53 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
   }
 });
 
+app.post('/api/ocr/jobs/:jobId/finalize', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
+  try {
+    const jobId = Number(req.params['jobId']);
+    if (!Number.isFinite(jobId) || jobId <= 0) {
+      res.status(400).json({ error: 'Invalid OCR job ID.' });
+      return;
+    }
+    const [job] = await db.select().from(ocrJobs).where(eq(ocrJobs.id, jobId)).limit(1);
+    if (!job) {
+      res.status(404).json({ error: 'OCR job not found.' });
+      return;
+    }
+    const completedSet = await getCompletedPagesForJob(jobId);
+    const [{ totalDrafts }] = await db
+      .select({ totalDrafts: count() })
+      .from(ocrDraftRecords)
+      .where(eq(ocrDraftRecords.jobId, jobId));
+
+    const processedPages = Math.min(job.totalPages, Math.max(job.processedPages, completedSet.size));
+    const nextStatus =
+      job.status === 'completed'
+        ? 'completed'
+        : processedPages >= job.totalPages
+          ? 'needs_review'
+          : job.status;
+
+    const [updatedJob] = await db
+      .update(ocrJobs)
+      .set({
+        processedPages,
+        extractedCount: Number(totalDrafts),
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(ocrJobs.id, jobId))
+      .returning();
+
+    res.json({
+      job: updatedJob,
+      completedPageNumbers: Array.from(completedSet).sort((a, b) => a - b),
+    });
+  } catch (error) {
+    console.error('Finalize OCR job failed:', error);
+    res.status(500).json({ error: 'Failed to finalize OCR job.' });
+  }
+});
+
 app.get('/api/ocr/jobs/:jobId/drafts', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const jobId = Number(req.params['jobId']);
@@ -1333,13 +1451,20 @@ app.get('/api/ocr/jobs/:jobId/drafts', requireAuth, requirePermission('canImport
       return;
     }
 
-    const drafts = await db
-      .select()
-      .from(ocrDraftRecords)
-      .where(eq(ocrDraftRecords.jobId, jobId))
-      .orderBy(ocrDraftRecords.pageNumber, ocrDraftRecords.id);
+    const [drafts, completedSet] = await Promise.all([
+      db
+        .select()
+        .from(ocrDraftRecords)
+        .where(eq(ocrDraftRecords.jobId, jobId))
+        .orderBy(ocrDraftRecords.pageNumber, ocrDraftRecords.id),
+      getCompletedPagesForJob(jobId),
+    ]);
 
-    res.json({ job, drafts });
+    res.json({
+      job,
+      drafts,
+      completedPageNumbers: Array.from(completedSet).sort((a, b) => a - b),
+    });
   } catch (error) {
     console.error('Load OCR drafts failed:', error);
     res.status(500).json({ error: 'Failed to load extracted drafts.' });

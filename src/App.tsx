@@ -8,6 +8,7 @@ import {
   ListFilter,
   LogOut,
   Moon,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
@@ -40,6 +41,11 @@ import {
   setMemorySessionToken,
 } from './lib/api.ts';
 import { auth, logOutFirebase } from './lib/firebase.ts';
+import {
+  clearBackgroundJobsOnLogout,
+  setBackgroundJobsOnDataMutated,
+  useBackgroundJobs,
+} from './lib/background-jobs.ts';
 import {
   clearDecryptedMemoryCache,
   queueOfflineBookmarkNote,
@@ -88,8 +94,27 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [groups, setGroups] = useState<BookmarkGroupItem[]>([]);
   const [dataRevision, setDataRevision] = useState(0);
+  const bg = useBackgroundJobs();
 
   const t = TRANSLATIONS[lang];
+
+  useEffect(() => {
+    setBackgroundJobsOnDataMutated(() => setDataRevision((r) => r + 1));
+    return () => setBackgroundJobsOnDataMutated(null);
+  }, []);
+
+  const hasActiveBackgroundJob =
+    bg.ocrProgress.running || bg.importProgress.running;
+
+  useEffect(() => {
+    if (!hasActiveBackgroundJob) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasActiveBackgroundJob]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -164,6 +189,7 @@ export default function App() {
       }
       await logOutFirebase().catch(() => {});
     } finally {
+      await clearBackgroundJobsOnLogout();
       clearDecryptedMemoryCache();
       setMemorySessionToken(null);
       setUser(null);
@@ -283,13 +309,28 @@ export default function App() {
     { id: 'settings', label: t.nav.settings, icon: Settings, visible: true },
   ];
 
-  const mobileNavItems = navItems.filter((i) =>
-    ['dashboard', 'search', 'bookmarks', 'data', 'offline'].includes(i.id) &&
-    i.visible
-  );
+  const mobileNavItems = navItems
+    .filter(
+      (i) =>
+        ['dashboard', 'search', 'bookmarks', 'data', 'offline'].includes(i.id) &&
+        i.visible
+    )
+    .map((item) => ({
+      ...item,
+      mobileLabel:
+        item.id === 'search'
+          ? lang === 'bn'
+            ? 'অনুসন্ধান'
+            : 'Search'
+          : item.id === 'offline'
+            ? lang === 'bn'
+              ? 'অফলাইন'
+              : 'Offline'
+            : item.label,
+    }));
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex">
+    <div className="h-dvh w-full overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside className="no-print hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
@@ -344,9 +385,9 @@ export default function App() {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top Bar (3-zone contract) */}
-        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/95 backdrop-blur px-4 sm:px-6 py-3 dark:border-slate-800 dark:bg-slate-900/95">
+        <header className="no-print shrink-0 z-30 flex items-center justify-between gap-2 sm:gap-4 border-b border-slate-200 bg-white/95 backdrop-blur px-4 sm:px-6 py-3 dark:border-slate-800 dark:bg-slate-900/95">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex lg:hidden h-8 w-8 items-center justify-center rounded-lg bg-blue-700 text-white shrink-0">
               <ShieldCheck className="h-4 w-4" />
@@ -409,7 +450,71 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 pb-6 lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
+          {page !== 'data' && canOcr && hasActiveBackgroundJob && (
+            <button
+              type="button"
+              onClick={() => setPage('data')}
+              className="no-print mb-4 w-full text-left rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200 transition-colors cursor-pointer space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-2 min-w-0 truncate">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  <span className="truncate">
+                    {bg.ocrProgress.running
+                      ? bg.ocrProgress.statusText
+                      : bg.importProgress.statusText}
+                  </span>
+                </span>
+                <span className="font-mono-tabular shrink-0">
+                  {bg.ocrProgress.running
+                    ? `${Math.min(
+                        100,
+                        Math.round(
+                          (bg.ocrProgress.current /
+                            Math.max(1, bg.ocrProgress.total)) *
+                            100
+                        )
+                      )}%`
+                    : `${Math.min(
+                        100,
+                        Math.round(
+                          (bg.importProgress.currentChunk /
+                            Math.max(1, bg.importProgress.totalChunks)) *
+                            100
+                        )
+                      )}%`}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-blue-200 dark:bg-blue-900 overflow-hidden">
+                <div
+                  className="h-full bg-blue-700 transition-all duration-300"
+                  style={{
+                    width: `${
+                      bg.ocrProgress.running
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (bg.ocrProgress.current /
+                                Math.max(1, bg.ocrProgress.total)) *
+                                100
+                            )
+                          )
+                        : Math.min(
+                            100,
+                            Math.round(
+                              (bg.importProgress.currentChunk /
+                                Math.max(1, bg.importProgress.totalChunks)) *
+                                100
+                            )
+                          )
+                    }%`,
+                  }}
+                />
+              </div>
+            </button>
+          )}
+
           {page === 'dashboard' && (
             <DashboardView
               key={dataRevision}
@@ -474,6 +579,10 @@ export default function App() {
               lang={lang}
               user={user}
               onDataMutated={() => setDataRevision((r) => r + 1)}
+              onOpenDatasetRecords={(datasetId) => {
+                setFilters({ ...EMPTY_FILTERS, datasetId: String(datasetId) });
+                setPage('results');
+              }}
             />
           )}
 
@@ -500,30 +609,30 @@ export default function App() {
             <OfflineStatusView lang={lang} user={user} isOnline={isOnline} />
           )}
         </main>
-      </div>
 
-      {/* Mobile Bottom Navigation */}
-      <nav className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur flex items-center justify-around py-1.5 px-2 dark:border-slate-800 dark:bg-slate-900/95">
-        {mobileNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = page === item.id;
-          return (
-            <button
-              type="button"
-              key={item.id}
-              onClick={() => setPage(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                active
-                  ? 'text-blue-700 dark:text-blue-400'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              <Icon className="h-4 w-4" />
-              <span className="truncate max-w-[68px]">{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+        {/* Pinned Bottom Navigation (always visible even when scrolling) */}
+        <nav className="no-print lg:hidden shrink-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur flex items-center justify-around py-1.5 px-1 pb-[max(0.375rem,env(safe-area-inset-bottom))] dark:border-slate-800 dark:bg-slate-900/95">
+          {mobileNavItems.map((item) => {
+            const Icon = item.icon;
+            const active = page === item.id;
+            return (
+              <button
+                type="button"
+                key={item.id}
+                onClick={() => setPage(item.id)}
+                className={`flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-1 py-1 rounded-lg text-[10.5px] leading-tight font-medium cursor-pointer ${
+                  active
+                    ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate w-full text-center">{item.mobileLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
 
       {/* Voter Detail Sheet Modal */}
       {modalVoter && (

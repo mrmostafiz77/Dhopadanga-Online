@@ -51,16 +51,27 @@ export const BookmarksAndHistory: React.FC<BookmarksAndHistoryProps> = ({
     setTab(initialTab);
   }, [initialTab]);
 
-  const loadHistory = () => {
+  const loadHistory = (isMounted?: () => boolean) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     apiFetch<{ history: SearchHistoryItem[] }>('/api/history')
-      .then((res) => setHistory(res.history))
+      .then((res) => {
+        if (!isMounted || isMounted()) setHistory(res.history);
+      })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Failed to load search history.');
+        if (!isMounted || isMounted()) {
+          setError(
+            err instanceof Error ? err.message : 'Failed to load search history.'
+          );
+        }
       });
   };
 
   useEffect(() => {
-    loadHistory();
+    let active = true;
+    loadHistory(() => active);
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleCreateGroup = async (e: React.FormEvent) => {

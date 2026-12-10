@@ -146,7 +146,27 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
           const b = normalizeSearchString(needle);
           if (!b) return true;
           const a = normalizeSearchString(val);
+          if (filters.matchMode === 'exact') return a === b;
+          const tokens = b.split(/\s+/).filter(Boolean);
+          return tokens.every((tok) => a.includes(tok));
+        };
+
+        const matchDob = (val: string | null | undefined, needle: string) => {
+          const b = normalizeSearchString(needle).replace(/[.\-]/g, '/');
+          if (!b) return true;
+          const a = normalizeSearchString(val).replace(/[.\-]/g, '/');
           return filters.matchMode === 'exact' ? a === b : a.includes(b);
+        };
+
+        const matchSerial = (val: string | null | undefined, numVal: number, needle: string) => {
+          const b = normalizeSearchString(needle);
+          if (!b) return true;
+          const a = normalizeSearchString(val);
+          const parsedNeedle = Number.parseInt(b.replace(/[^0-9]/g, ''), 10);
+          if (filters.matchMode === 'exact') {
+            return a === b || (Number.isFinite(parsedNeedle) && parsedNeedle > 0 && numVal === parsedNeedle);
+          }
+          return a.includes(b) || (Number.isFinite(parsedNeedle) && parsedNeedle > 0 && numVal === parsedNeedle);
         };
 
         const qNorm = normalizeSearchString(filters.q);
@@ -168,7 +188,8 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                 : []),
             ];
             const haystack = normalizeSearchString(searchableParts.filter(Boolean).join(' '));
-            if (!haystack.includes(qNorm)) return false;
+            const tokens = qNorm.split(/\s+/).filter(Boolean);
+            if (!tokens.every((tok) => haystack.includes(tok))) return false;
           }
           if (filters.datasetId !== 'all' && String(r.datasetId || '') !== filters.datasetId) {
             return false;
@@ -203,12 +224,12 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
             return false;
           }
           if (!match(r.voterNo, filters.voterNo)) return false;
-          if (!match(r.serialNo, filters.serialNo)) return false;
+          if (!matchSerial(r.serialNo, r.serialNum, filters.serialNo)) return false;
           if (canSearchSensitive) {
             if (!match(r.fatherName, filters.fatherName)) return false;
             if (!match(r.motherName, filters.motherName)) return false;
             if (!match(r.houseAddress, filters.houseAddress)) return false;
-            if (!match(r.dateOfBirth, filters.dateOfBirth)) return false;
+            if (!matchDob(r.dateOfBirth, filters.dateOfBirth)) return false;
           }
           return true;
         });
@@ -440,53 +461,10 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Row 1: Area | Gender */}
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <MapPin className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-              <span>{t.search.selectArea}</span>
-            </label>
-            <select
-              value={filters.area}
-              onChange={(e) => {
-                setPage(1);
-                setFilters((f) => ({ ...f, area: e.target.value }));
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-            >
-              <option value="all">{t.search.allAreas}</option>
-              {meta.areas.map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <Users className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-              <span>{t.search.selectGender}</span>
-            </label>
-            <select
-              value={filters.gender}
-              onChange={(e) => {
-                setPage(1);
-                setFilters((f) => ({ ...f, gender: e.target.value }));
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-            >
-              <option value="all">{t.search.allGenders}</option>
-              <option value="male">{t.search.male}</option>
-              <option value="female">{t.search.female}</option>
-              <option value="other">{t.search.other}</option>
-            </select>
-          </div>
-
-          {/* Row 2: Voter Name | Address */}
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <Search className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+          {/* 1. Voter Name (Top Prominent Full-Width) */}
+          <div className="md:col-span-2">
+            <label className="mb-2 flex items-center gap-2 text-sm font-bold text-slate-800 dark:text-slate-200">
+              <Search className="h-4 w-4 text-blue-700 dark:text-blue-400" />
               <span>{t.search.voterName}</span>
             </label>
             <div className="relative">
@@ -498,7 +476,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                   setFilters((f) => ({ ...f, voterName: e.target.value }));
                 }}
                 placeholder={t.search.voterNamePh}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 pr-8 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                className="w-full rounded-xl border-2 border-blue-200 bg-white px-4 py-3.5 pr-11 text-base font-medium text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:focus:border-blue-500"
               />
               {filters.voterName && (
                 <button
@@ -507,39 +485,16 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                     setPage(1);
                     setFilters((f) => ({ ...f, voterName: '' }));
                   }}
-                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+                  aria-label="Clear voter name"
+                  className="absolute inset-y-0 right-3 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-5 w-5" />
                 </button>
               )}
             </div>
           </div>
 
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <Home className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-              <span>{t.search.houseAddress}</span>
-            </label>
-            <input
-              type="text"
-              disabled={!canSearchSensitive}
-              value={filters.houseAddress}
-              onChange={(e) => {
-                setPage(1);
-                setFilters((f) => ({ ...f, houseAddress: e.target.value }));
-              }}
-              placeholder={
-                canSearchSensitive
-                  ? t.search.houseAddressPh
-                  : lang === 'bn'
-                    ? 'সংরক্ষিত (অনুমোদিত রোল)'
-                    : 'Protected (Authorized role only)'
-              }
-              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:disabled:bg-slate-800/50"
-            />
-          </div>
-
-          {/* Row 3: Father's Name | Mother's Name */}
+          {/* 2. Father's Name | 3. Mother's Name */}
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
               <User className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
@@ -580,7 +535,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
             />
           </div>
 
-          {/* Row 4: Date of Birth | Parents Status */}
+          {/* 4. Date of Birth | 5. Village (Area) */}
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
               <Calendar className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
@@ -601,26 +556,44 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
 
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <Users className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-              <span>{t.search.parentsStatus}</span>
+              <MapPin className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+              <span>{lang === 'bn' ? 'গ্রাম' : 'Village / Area'}</span>
             </label>
             <select
-              value={filters.parentsStatus}
+              value={filters.area}
               onChange={(e) => {
                 setPage(1);
-                setFilters((f) => ({ ...f, parentsStatus: e.target.value }));
+                setFilters((f) => ({ ...f, area: e.target.value }));
               }}
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             >
-              <option value="all">{t.search.parentsAll}</option>
-              <option value="both_alive">{t.search.bothAlive}</option>
-              <option value="father_deceased">{t.search.fatherDeceased}</option>
-              <option value="mother_deceased">{t.search.motherDeceased}</option>
-              <option value="both_deceased">{t.search.bothDeceased}</option>
+              <option value="all">{lang === 'bn' ? 'সব গ্রাম / এলাকা' : t.search.allAreas}</option>
+              {meta.areas.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
             </select>
           </div>
 
-          {/* Row 5: Voter No | Serial No */}
+          {/* 6. Serial No | 7. Voter No */}
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <Hash className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+              <span>{t.search.serialNo}</span>
+            </label>
+            <input
+              type="text"
+              value={filters.serialNo}
+              onChange={(e) => {
+                setPage(1);
+                setFilters((f) => ({ ...f, serialNo: e.target.value }));
+              }}
+              placeholder={t.search.serialNoPh}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
               <CreditCard className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
@@ -644,7 +617,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                     setPage(1);
                     setFilters((f) => ({ ...f, voterNo: '' }));
                   }}
-                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+                  className="absolute inset-y-0 right-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -652,20 +625,70 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
             </div>
           </div>
 
+          {/* 8. Gender | Parents Status */}
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-              <Hash className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-              <span>{t.search.serialNo}</span>
+              <Users className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+              <span>{lang === 'bn' ? 'লিঙ্গ' : t.search.selectGender}</span>
+            </label>
+            <select
+              value={filters.gender}
+              onChange={(e) => {
+                setPage(1);
+                setFilters((f) => ({ ...f, gender: e.target.value }));
+              }}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            >
+              <option value="all">{t.search.allGenders}</option>
+              <option value="male">{t.search.male}</option>
+              <option value="female">{t.search.female}</option>
+              <option value="other">{t.search.other}</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <Users className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+              <span>{t.search.parentsStatus}</span>
+            </label>
+            <select
+              value={filters.parentsStatus}
+              onChange={(e) => {
+                setPage(1);
+                setFilters((f) => ({ ...f, parentsStatus: e.target.value }));
+              }}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            >
+              <option value="all">{t.search.parentsAll}</option>
+              <option value="both_alive">{t.search.bothAlive}</option>
+              <option value="father_deceased">{t.search.fatherDeceased}</option>
+              <option value="mother_deceased">{t.search.motherDeceased}</option>
+              <option value="both_deceased">{t.search.bothDeceased}</option>
+            </select>
+          </div>
+
+          {/* House / Address */}
+          <div className="md:col-span-2">
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <Home className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+              <span>{t.search.houseAddress}</span>
             </label>
             <input
               type="text"
-              value={filters.serialNo}
+              disabled={!canSearchSensitive}
+              value={filters.houseAddress}
               onChange={(e) => {
                 setPage(1);
-                setFilters((f) => ({ ...f, serialNo: e.target.value }));
+                setFilters((f) => ({ ...f, houseAddress: e.target.value }));
               }}
-              placeholder={t.search.serialNoPh}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              placeholder={
+                canSearchSensitive
+                  ? t.search.houseAddressPh
+                  : lang === 'bn'
+                    ? 'সংরক্ষিত (অনুমোদিত রোল)'
+                    : 'Protected (Authorized role only)'
+              }
+              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:disabled:bg-slate-800/50"
             />
           </div>
         </div>

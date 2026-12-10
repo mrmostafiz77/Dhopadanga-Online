@@ -110,9 +110,16 @@ function parseGeminiApiError(err: unknown): {
     };
   }
 
-  if (parsedStatus === 403 || (parsedStatus === 400 && lower.includes('api key'))) {
+  if (
+    parsedStatus === 401 ||
+    parsedStatus === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('unauthenticated') ||
+    (parsedStatus === 400 && lower.includes('api key'))
+  ) {
     return {
-      status: parsedStatus,
+      status: parsedStatus === 400 ? 400 : parsedStatus === 401 ? 401 : 403,
       message:
         'Gemini API key permission or configuration issue. Please check GEMINI_API_KEY in Settings > Secrets.',
       retryable: false,
@@ -126,6 +133,44 @@ function parseGeminiApiError(err: unknown): {
   };
 }
 
+function extractHeaderFragment(cleaned: string): Partial<OcrPageContext> | undefined {
+  const headerKeyIdx = cleaned.indexOf('"detectedHeader"');
+  if (headerKeyIdx === -1) return undefined;
+  const objStart = cleaned.indexOf('{', headerKeyIdx);
+  if (objStart === -1) return undefined;
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = objStart; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(cleaned.slice(objStart, i + 1)) as Partial<OcrPageContext>;
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function parseOcrJsonSafely(rawText: string): {
   detectedHeader?: Partial<OcrPageContext>;
   voters?: Array<Partial<OcrExtractedVoter>>;
@@ -136,7 +181,9 @@ function parseOcrJsonSafely(rawText: string): {
     .replace(/```\s*$/, '')
     .trim();
 
-  if (!cleaned) return { voters: [] };
+  if (!cleaned) {
+    throw new GeminiOcrError('OCR returned an empty response. Retrying page.', 502, true);
+  }
   try {
     return JSON.parse(cleaned) as {
       detectedHeader?: Partial<OcrPageContext>;
@@ -144,6 +191,7 @@ function parseOcrJsonSafely(rawText: string): {
     };
   } catch {
     // Salvage complete voter objects if a super-dense page hit output truncation
+    const detectedHeader = extractHeaderFragment(cleaned);
     const votersKeyIdx = cleaned.indexOf('"voters"');
     const arrayStart = votersKeyIdx !== -1 ? cleaned.indexOf('[', votersKeyIdx) : -1;
     if (arrayStart === -1) {
@@ -190,7 +238,7 @@ function parseOcrJsonSafely(rawText: string): {
     }
 
     if (salvagedVoters.length > 0) {
-      return { voters: salvagedVoters };
+      return { detectedHeader, voters: salvagedVoters };
     }
     throw new GeminiOcrError('OCR returned incomplete JSON. Please retry this page.', 502, true);
   }
@@ -277,8 +325,8 @@ Strict Extraction Rules:
 4. Deceased Parent Detection: Look for "মৃত", "(মৃত)", or "মৃঃ" beside পিতা/স্বামী or মাতা. Set parentsStatus to "both_alive", "father_deceased", "mother_deceased", "both_deceased", or "unknown". Remove the word "(মৃত)" from fatherName/motherName itself.
 5. Gender: Determine "male", "female", or "other" from the page title ("পুরুষ ভোটার"/"মহিলা ভোটার"), relation label ("পিতা" vs "স্বামী"), or contextual clues.
 6. English Transliteration: Provide an accurate phonetic English spelling in voterNameEn (e.g., "Md Abdul Awal Bhuiyan").
-7. Header Metadata: Extract জেলা, উপজেলা/থানা, ইউনিয়ন/পৌরসভা, ওয়ার্ড নং, ভোটার এলাকা from the page header if visible, falling back to provided context.
-8. Honest Confidence & Warnings: Rate confidence 0-100. Set hasWarning=true with a clear reason if any digit or Bengali character is smudged, cropped, or uncertain, or if voterNo length is not 10/12/13/17.`;
+7. Header Metadata: Extract জেলা, উপজেলা/থানা, ইউনিয়ন/পৌরসভা, ওয়ার্ড নং, ভোটার এলাকা ONCE in detectedHeader (falling back to provided context). Do not repeat administrative fields inside individual voter objects unless a specific voter box shows a different area.
+8. Honest Confidence & Warnings: Rate confidence 0-100. Set hasWarning=true with a clear reason only if any digit or Bengali character is smudged, cropped, or uncertain, or if voterNo length is not 10/12/13/17.`;
 
   const promptText = `Extract all voter records from this scanned Bangladesh voter list page image in reading order.
 Fallback administrative context (use when not explicitly printed on the page):
@@ -319,10 +367,6 @@ Default Gender: ${context.defaultGender || ''}`;
             occupation: { type: Type.STRING },
             houseAddress: { type: Type.STRING },
             area: { type: Type.STRING },
-            wardNo: { type: Type.STRING },
-            unionMunicipality: { type: Type.STRING },
-            upazila: { type: Type.STRING },
-            district: { type: Type.STRING },
             confidence: { type: Type.INTEGER },
             hasWarning: { type: Type.BOOLEAN },
             warningReason: { type: Type.STRING },
@@ -343,7 +387,10 @@ Default Gender: ${context.defaultGender || ''}`;
   ];
 
   let lastParsedError: { status: number; message: string; retryable: boolean } | null = null;
-  let responseText: string | undefined;
+  let parsed: {
+    detectedHeader?: Partial<OcrPageContext>;
+    voters?: Array<Partial<OcrExtractedVoter>>;
+  } | null = null;
   const now = Date.now();
 
   for (let mIdx = 0; mIdx < modelAttempts.length; mIdx++) {
@@ -371,7 +418,7 @@ Default Gender: ${context.defaultGender || ''}`;
           config: {
             systemInstruction,
             maxOutputTokens: 16384,
-            abortSignal: AbortSignal.timeout(45_000),
+            abortSignal: AbortSignal.timeout(90_000),
             responseMimeType: 'application/json',
             responseSchema,
             ...(candidate.useLowThinking
@@ -379,12 +426,20 @@ Default Gender: ${context.defaultGender || ''}`;
               : { temperature: 0 }),
           },
         });
-        responseText = response.text;
+        parsed = parseOcrJsonSafely(response.text ?? '');
         lastParsedError = null;
         break;
       } catch (err) {
         const rawErrMsg = err instanceof Error ? err.message : String(err);
-        lastParsedError = parseGeminiApiError(err);
+        if (err instanceof GeminiOcrError) {
+          lastParsedError = {
+            status: err.statusCode,
+            message: err.message,
+            retryable: err.retryable,
+          };
+        } else {
+          lastParsedError = parseGeminiApiError(err);
+        }
         if (!lastParsedError.retryable) {
           throw new GeminiOcrError(
             lastParsedError.message,
@@ -400,10 +455,10 @@ Default Gender: ${context.defaultGender || ''}`;
           break;
         }
         if (attempt < candidate.retries - 1) {
-          const baseDelay = mIdx === 0 ? 600 : 900;
+          const baseDelay = mIdx === 0 ? 400 : 750;
           const delayMs =
-            Math.min(4500, baseDelay * Math.pow(1.7, attempt)) +
-            Math.floor(Math.random() * 250);
+            Math.min(4000, baseDelay * Math.pow(1.65, attempt)) +
+            Math.floor(Math.random() * 200);
           await sleep(delayMs);
         } else if (hasNextModel) {
           modelCooldownUntil[candidate.model] = Date.now() + 60_000;
@@ -411,12 +466,12 @@ Default Gender: ${context.defaultGender || ''}`;
       }
     }
 
-    if (responseText !== undefined && !lastParsedError) {
+    if (parsed !== null && !lastParsedError) {
       break;
     }
   }
 
-  if (lastParsedError || responseText === undefined) {
+  if (lastParsedError || parsed === null) {
     throw new GeminiOcrError(
       lastParsedError?.message ||
         'AI OCR service is temporarily unavailable. Please try again shortly.',
@@ -424,8 +479,6 @@ Default Gender: ${context.defaultGender || ''}`;
       lastParsedError?.retryable ?? true
     );
   }
-
-  const parsed = parseOcrJsonSafely(responseText ?? '{}');
 
   const header = {
     district: normalizeBengaliText(parsed.detectedHeader?.district || context.district || ''),

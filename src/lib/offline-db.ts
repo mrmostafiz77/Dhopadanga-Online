@@ -1,10 +1,11 @@
 import type { VoterRecord } from '../types.ts';
 
 const DB_NAME = 'vlps_encrypted_offline_vault';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_RECORDS = 'approved_records';
 const STORE_META = 'vault_meta';
 const STORE_PENDING = 'pending_sync';
+const STORE_UPLOADED_FILES = 'uploaded_files';
 const CHUNK_SIZE = 100;
 
 interface EncryptedChunkEnvelope {
@@ -28,6 +29,22 @@ export interface PendingOfflineChange {
   voterId: number;
   note: string;
   createdAt: string;
+}
+
+export interface UploadedFileMeta {
+  id: string;
+  kind: 'pdf' | 'spreadsheet';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  jobId?: number;
+  batchId?: number;
+  datasetId?: number;
+  uploadedAt: string;
+}
+
+interface StoredUploadedFile extends UploadedFileMeta {
+  blob: Blob;
 }
 
 // Fast in-memory session caches (purged on logout / vault clear)
@@ -70,6 +87,9 @@ function openVaultDb(): Promise<IDBDatabase> {
           keyPath: 'id',
           autoIncrement: true,
         });
+      }
+      if (!db.objectStoreNames.contains(STORE_UPLOADED_FILES)) {
+        db.createObjectStore(STORE_UPLOADED_FILES, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -300,4 +320,107 @@ export async function clearOfflineVault(): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function saveUploadedFileBlob(
+  entry: UploadedFileMeta & { blob: Blob }
+): Promise<void> {
+  try {
+    const db = await openVaultDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_UPLOADED_FILES, 'readwrite');
+      tx.objectStore(STORE_UPLOADED_FILES).put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Graceful no-op if browser storage quota rejects large files
+  }
+}
+
+export async function updateUploadedFileMetadata(
+  id: string,
+  patch: Partial<UploadedFileMeta>
+): Promise<void> {
+  try {
+    const db = await openVaultDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_UPLOADED_FILES, 'readwrite');
+      const store = tx.objectStore(STORE_UPLOADED_FILES);
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const existing = req.result as StoredUploadedFile | undefined;
+        if (existing) {
+          store.put({ ...existing, ...patch });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage update error
+  }
+}
+
+export async function listUploadedFilesMeta(): Promise<UploadedFileMeta[]> {
+  try {
+    const db = await openVaultDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_UPLOADED_FILES, 'readonly');
+      const store = tx.objectStore(STORE_UPLOADED_FILES);
+      const items: UploadedFileMeta[] = [];
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as StoredUploadedFile;
+          items.push({
+            id: val.id,
+            kind: val.kind,
+            fileName: val.fileName,
+            mimeType: val.mimeType,
+            sizeBytes: val.sizeBytes,
+            jobId: val.jobId,
+            batchId: val.batchId,
+            datasetId: val.datasetId,
+            uploadedAt: val.uploadedAt,
+          });
+          cursor.continue();
+        } else {
+          items.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+          resolve(items);
+        }
+      };
+      cursorReq.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function getUploadedFileBlob(
+  id: string
+): Promise<{ fileName: string; mimeType: string; blob: Blob } | null> {
+  try {
+    const db = await openVaultDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_UPLOADED_FILES, 'readonly');
+      const req = tx.objectStore(STORE_UPLOADED_FILES).get(id);
+      req.onsuccess = () => {
+        const val = req.result as StoredUploadedFile | undefined;
+        if (val && val.blob) {
+          resolve({
+            fileName: val.fileName,
+            mimeType: val.mimeType,
+            blob: val.blob,
+          });
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
 }

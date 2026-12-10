@@ -103,6 +103,12 @@ function parseCsvText(rawText: string): string[][] {
 }
 
 function normalizeCellText(val: unknown): string {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const dd = String(val.getUTCDate()).padStart(2, '0');
+    const mm = String(val.getUTCMonth() + 1).padStart(2, '0');
+    const yyyy = val.getUTCFullYear();
+    return `${dd}/${mm}/${yyyy}`;
+  }
   return String(val ?? '')
     .replace(/[\u200B\uFEFF]/g, '')
     .replace(/\u09C7\u09BE/g, '\u09CB')
@@ -152,7 +158,7 @@ function mapKeyValueRow(row: Record<string, unknown>): Record<string, unknown> {
     voterNameBn: get(
       ['voternamebn', 'voter_name_bn', 'name_bn', 'ভোটারের নাম', 'নাম', 'name'],
       ['voter name (bn)', 'voter name', 'ভোটারের নাম', 'name'],
-      ['father', 'mother', 'spouse', 'english', 'name_en', 'voternameen', 'পিতা', 'মাতা', 'স্বামী', 'স্ত্রী']
+      ['father', 'mother', 'spouse', 'english', '(en)', 'name_en', 'voternameen', 'পিতা', 'মাতা', 'স্বামী', 'স্ত্রী']
     ),
     voterNameEn: get(
       ['voternameen', 'voter_name_en', 'name_en', 'voter name (en)'],
