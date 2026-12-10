@@ -25,6 +25,7 @@ import type {
   AppLanguage,
   AuthUser,
   BookmarkGroupItem,
+  BookmarkItem,
   VoterRecord,
 } from '../types.ts';
 
@@ -33,6 +34,7 @@ interface VoterDetailModalProps {
   user: AuthUser;
   voter: VoterRecord;
   isBookmarked: boolean;
+  existingBookmark?: BookmarkItem;
   groups: BookmarkGroupItem[];
   onClose: () => void;
   onUpdated: (updated: VoterRecord) => void;
@@ -45,6 +47,7 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
   user,
   voter,
   isBookmarked,
+  existingBookmark,
   groups,
   onClose,
   onUpdated,
@@ -57,8 +60,10 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [savingBookmark, setSavingBookmark] = useState(false);
   const [modalError, setModalError] = useState('');
-  const [bookmarkNote, setBookmarkNote] = useState('');
-  const [bookmarkGroupId, setBookmarkGroupId] = useState<string>('');
+  const [bookmarkNote, setBookmarkNote] = useState(existingBookmark?.note || '');
+  const [bookmarkGroupId, setBookmarkGroupId] = useState<string>(
+    existingBookmark?.groupId ? String(existingBookmark.groupId) : ''
+  );
   const [showBookmarkBox, setShowBookmarkBox] = useState(false);
   const [form, setForm] = useState({
     voterNameBn: voter.voterNameBn,
@@ -106,6 +111,13 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
     setShowBookmarkBox(false);
     setModalError('');
   }, [voter.id]);
+
+  useEffect(() => {
+    setBookmarkNote(existingBookmark?.note || '');
+    setBookmarkGroupId(
+      existingBookmark?.groupId ? String(existingBookmark.groupId) : ''
+    );
+  }, [voter.id, existingBookmark?.id, existingBookmark?.groupId, existingBookmark?.note]);
 
   const canEdit =
     (user.role === 'admin' || user.permissions.canImportOcr) &&

@@ -109,6 +109,8 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const hasMountedRef = useRef(false);
+  const saveHistoryOnEffectRef = useRef(false);
+  const [submitNonce, setSubmitNonce] = useState(0);
 
   const canExport = user.role === 'admin' || user.permissions.canExportExcel;
   const canSearchSensitive =
@@ -147,8 +149,34 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
           return filters.matchMode === 'exact' ? a === b : a.includes(b);
         };
 
+        const qNorm = normalizeSearchString(filters.q);
+
         const filtered = offlineList.filter((r) => {
+          if (qNorm) {
+            const searchableParts = [
+              r.serialNo,
+              r.voterNo,
+              r.voterNameBn,
+              r.voterNameEn,
+              r.area,
+              r.wardNo,
+              r.unionMunicipality,
+              r.upazila,
+              r.district,
+              ...(canSearchSensitive
+                ? [r.fatherName, r.motherName, r.houseAddress, r.dateOfBirth]
+                : []),
+            ];
+            const haystack = normalizeSearchString(searchableParts.filter(Boolean).join(' '));
+            if (!haystack.includes(qNorm)) return false;
+          }
           if (filters.datasetId !== 'all' && String(r.datasetId || '') !== filters.datasetId) {
+            return false;
+          }
+          if (
+            filters.verificationStatus !== 'all' &&
+            r.verificationStatus !== filters.verificationStatus
+          ) {
             return false;
           }
           if (filters.area !== 'all' && !normExact(r.area, filters.area)) return false;
@@ -176,10 +204,12 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
           }
           if (!match(r.voterNo, filters.voterNo)) return false;
           if (!match(r.serialNo, filters.serialNo)) return false;
-          if (!match(r.fatherName, filters.fatherName)) return false;
-          if (!match(r.motherName, filters.motherName)) return false;
-          if (!match(r.houseAddress, filters.houseAddress)) return false;
-          if (!match(r.dateOfBirth, filters.dateOfBirth)) return false;
+          if (canSearchSensitive) {
+            if (!match(r.fatherName, filters.fatherName)) return false;
+            if (!match(r.motherName, filters.motherName)) return false;
+            if (!match(r.houseAddress, filters.houseAddress)) return false;
+            if (!match(r.dateOfBirth, filters.dateOfBirth)) return false;
+          }
           return true;
         });
 
@@ -233,6 +263,13 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
         abortRef.current?.abort();
       };
     }
+    if (saveHistoryOnEffectRef.current) {
+      saveHistoryOnEffectRef.current = false;
+      executeSearch(page, true);
+      return () => {
+        abortRef.current?.abort();
+      };
+    }
     const timer = window.setTimeout(() => {
       executeSearch(page, false);
     }, 180);
@@ -240,7 +277,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
       window.clearTimeout(timer);
       abortRef.current?.abort();
     };
-  }, [filters, page, limit, isOnline, dataRevision]);
+  }, [filters, page, limit, isOnline, dataRevision, submitNonce]);
 
   const handleReset = () => {
     setFilters(EMPTY_FILTERS);
@@ -250,8 +287,9 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    saveHistoryOnEffectRef.current = true;
     setPage(1);
-    executeSearch(1, true);
+    setSubmitNonce((n) => n + 1);
     if (mode === 'search') {
       onNavigate('results');
     }
@@ -465,7 +503,10 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
               {filters.voterName && (
                 <button
                   type="button"
-                  onClick={() => setFilters((f) => ({ ...f, voterName: '' }))}
+                  onClick={() => {
+                    setPage(1);
+                    setFilters((f) => ({ ...f, voterName: '' }));
+                  }}
                   className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-4 w-4" />
@@ -599,7 +640,10 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
               {filters.voterNo && (
                 <button
                   type="button"
-                  onClick={() => setFilters((f) => ({ ...f, voterNo: '' }))}
+                  onClick={() => {
+                    setPage(1);
+                    setFilters((f) => ({ ...f, voterNo: '' }));
+                  }}
                   className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-4 w-4" />

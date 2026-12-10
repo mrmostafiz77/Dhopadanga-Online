@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { TRANSLATIONS } from '../i18n.ts';
 import { apiFetch, getDeviceMetadata, setMemorySessionToken } from '../lib/api.ts';
-import { signInWithGoogle } from '../lib/firebase.ts';
+import { logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
 import type { AppLanguage, AppTheme, AuthUser } from '../types.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
@@ -115,11 +115,39 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setLoading(true);
     try {
       setMemorySessionToken(null);
-      await signInWithGoogle();
-      const res = await apiFetch<{ user: AuthUser }>('/api/auth/me');
+      const credential = await signInWithGoogle();
+      const idToken = await credential.user.getIdToken();
+      const res = await apiFetch<{ user: AuthUser }>('/api/auth/me', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
       onAuthenticated(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      await logOutFirebase().catch(() => {});
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError(
+          lang === 'bn'
+            ? 'Google সাইন-ইন পপআপটি সম্পূর্ণ হওয়ার আগেই বন্ধ করা হয়েছে।'
+            : 'Google sign-in popup was closed before completing.'
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setError(
+          lang === 'bn'
+            ? 'ব্রাউজার পপআপ ব্লক করেছে। অনুগ্রহ করে এই সাইটের জন্য পপআপ অনুমতি দিন অথবা নতুন ট্যাবে খুলুন।'
+            : 'Browser blocked the sign-in popup. Please allow popups for this site or open the app in a new tab.'
+        );
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(
+          lang === 'bn'
+            ? 'এই ডোমেইনটি Firebase Auth-এ অনুমোদিত নয়।'
+            : 'This domain is not authorized for Firebase Google Sign-In.'
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      }
     } finally {
       setLoading(false);
     }

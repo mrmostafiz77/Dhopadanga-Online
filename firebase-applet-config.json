@@ -1,11 +1,12 @@
 {
-  "projectId": "possible-cinema-mmn89",
-  "appId": "1:1011397295355:web:386d0556d08f250fbcc45e",
-  "apiKey": "AIzaSyB2tghQI9Qo03QXHhHD-GhaqpU_IUO4jUg",
-  "authDomain": "possible-cinema-mmn89.firebaseapp.com",
-  "storageBucket": "possible-cinema-mmn89.firebasestorage.app",
-  "messagingSenderId": "1011397295355",
+  "projectId": "gen-lang-client-0626696829",
+  "appId": "1:827976640983:web:845de9d015c834274b4392",
+  "apiKey": "AIzaSyBpx_nq-LKmZQQzP5x60hy_H8DOO8g2kTo",
+  "authDomain": "gen-lang-client-0626696829.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-dhopadangaonline-f4ec7793-a047-48da-b93d-257a0a509a90",
+  "storageBucket": "gen-lang-client-0626696829.firebasestorage.app",
+  "messagingSenderId": "827976640983",
   "measurementId": "",
-  "oAuthClientId": "1011397295355-qk19894r1t4q48ug94nni2evnghb0bhf.apps.googleusercontent.com",
+  "oAuthClientId": "827976640983-nj1ad9r09tdp2hsupdos8ug0ejtppb8u.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

@@ -33,16 +33,34 @@ const ADMIN_EMAIL = (process.env['ADMIN_EMAIL'] || 'developer.mostafiz77@gmail.c
 export async function resolveOrProvisionFirebaseUser(
   uid: string,
   email: string,
-  displayName?: string
+  displayName?: string,
+  emailVerified = false
 ): Promise<AuthenticatedUser> {
+  const normalizedEmail = email.trim().toLowerCase();
   const existing = await db
     .select()
     .from(users)
     .where(eq(users.uid, uid))
     .limit(1);
 
-  if (existing[0]) {
-    const u = existing[0];
+  let matchedExisting = existing[0];
+  if (
+    !matchedExisting &&
+    emailVerified &&
+    normalizedEmail &&
+    !normalizedEmail.endsWith('@users.local') &&
+    !normalizedEmail.endsWith('@votersearch.local')
+  ) {
+    const byEmail = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+    matchedExisting = byEmail[0];
+  }
+
+  if (matchedExisting) {
+    const u = matchedExisting;
     const shouldRefreshLogin =
       !u.lastLoginAt || Date.now() - u.lastLoginAt.getTime() > 15 * 60_000;
     if (shouldRefreshLogin) {
@@ -71,7 +89,7 @@ export async function resolveOrProvisionFirebaseUser(
     .limit(1);
 
   const shouldBeAdmin =
-    !anyAdmin[0] || email.trim().toLowerCase() === ADMIN_EMAIL;
+    !anyAdmin[0] || normalizedEmail === ADMIN_EMAIL;
 
   const assignedRole = shouldBeAdmin ? 'admin' : 'viewer';
   const assignedPerms =
@@ -81,8 +99,8 @@ export async function resolveOrProvisionFirebaseUser(
     .insert(users)
     .values({
       uid,
-      email,
-      displayName: displayName || email.split('@')[0] || 'Authorized User',
+      email: normalizedEmail,
+      displayName: displayName || normalizedEmail.split('@')[0] || 'Authorized User',
       role: assignedRole,
       permissions: assignedPerms,
       isActive: true,
@@ -91,7 +109,7 @@ export async function resolveOrProvisionFirebaseUser(
     .onConflictDoUpdate({
       target: users.uid,
       set: {
-        email,
+        email: normalizedEmail,
         lastLoginAt: new Date(),
         updatedAt: new Date(),
       },
@@ -174,7 +192,8 @@ export const requireAuth = async (
       authUser = await resolveOrProvisionFirebaseUser(
         decoded.uid,
         decoded.email ?? `${decoded.uid}@users.local`,
-        typeof decoded.name === 'string' ? decoded.name : undefined
+        typeof decoded.name === 'string' ? decoded.name : undefined,
+        Boolean(decoded.email_verified)
       );
       if (deviceId) {
         const existingDevice = await db

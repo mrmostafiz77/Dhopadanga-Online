@@ -14,7 +14,7 @@ import {
   ScanText,
   Upload,
 } from 'lucide-react';
-import { toDisplayDigits, TRANSLATIONS } from '../i18n.ts';
+import { normalizeDigitsToEnBrowser, toDisplayDigits, TRANSLATIONS } from '../i18n.ts';
 import { apiFetch } from '../lib/api.ts';
 import { exportVotersToExcel, parseSpreadsheetFile } from '../lib/export-utils.ts';
 import type {
@@ -623,9 +623,9 @@ export const DataAndOcrView: React.FC<{
       });
       setDrafts((prev) =>
         prev.map((d) =>
-          d.reviewStatus === 'committed'
-            ? d
-            : { ...d, hasWarning: false, reviewStatus: 'approved' }
+          (d.reviewStatus === 'pending' || d.reviewStatus === 'corrected') && !d.committedVoterId
+            ? { ...d, hasWarning: false, warningReason: null, reviewStatus: 'approved' }
+            : d
         )
       );
       setNotice(
@@ -669,7 +669,7 @@ export const DataAndOcrView: React.FC<{
       id: d.id,
       datasetId: activeJob?.datasetId ?? null,
       serialNo: d.serialNo || '',
-      serialNum: Number(d.serialNo || 0),
+      serialNum: Number(normalizeDigitsToEnBrowser(d.serialNo || '0').replace(/\D/g, '') || 0),
       voterNo: d.voterNo || '',
       voterNameBn: d.voterNameBn,
       voterNameEn: d.voterNameEn,
@@ -1122,7 +1122,11 @@ export const DataAndOcrView: React.FC<{
                     </button>
                   </div>
 
-                  {drafts.some((d) => d.reviewStatus !== 'approved' && d.reviewStatus !== 'committed') && (
+                  {drafts.some(
+                    (d) =>
+                      (d.reviewStatus === 'pending' || d.reviewStatus === 'corrected') &&
+                      !d.committedVoterId
+                  ) && (
                     <button
                       type="button"
                       disabled={verifyingAll}

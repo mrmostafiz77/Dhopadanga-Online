@@ -56,10 +56,12 @@ export async function apiFetch<T = unknown>(
   input: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const token = await getActiveBearerToken();
   const headers = new Headers(init.headers);
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+  if (!headers.has('Authorization')) {
+    const token = await getActiveBearerToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
   const { deviceLabel, platform } = getDeviceMetadata();
   headers.set('x-device-id', getOrCreateDeviceId());

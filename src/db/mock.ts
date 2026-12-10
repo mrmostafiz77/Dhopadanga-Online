@@ -492,6 +492,7 @@ class MockInsertBuilder implements PromiseLike<any[]> {
   private _values: Row[] = [];
   private _conflictTarget?: any;
   private _conflictSet?: Row;
+  private _returningFields?: Record<string, any>;
 
   constructor(table: Table) {
     this._table = table;
@@ -508,8 +509,20 @@ class MockInsertBuilder implements PromiseLike<any[]> {
     return this;
   }
 
-  returning() {
+  returning(fields?: Record<string, any>) {
+    this._returningFields = fields;
     return this;
+  }
+
+  private project(row: Row): Row {
+    if (!this._returningFields) return { ...row };
+    const out: Row = {};
+    for (const [alias, target] of Object.entries(this._returningFields)) {
+      if (isColumn(target)) {
+        out[alias] = row[getJsKeyForColumn(target)] ?? null;
+      }
+    }
+    return out;
   }
 
   private execute(): Row[] {
@@ -522,18 +535,27 @@ class MockInsertBuilder implements PromiseLike<any[]> {
         const targetKey = getJsKeyForColumn(this._conflictTarget);
         const existing = store.rows.find((r) => r[targetKey] === item[targetKey]);
         if (existing) {
+          const before = { ...existing };
           for (const [k, v] of Object.entries(this._conflictSet)) {
             if (v !== undefined) {
-              existing[k] = evalUpdateValue(v, existing, this._table);
+              existing[k] = evalUpdateValue(v, before, this._table);
             }
           }
-          inserted.push({ ...existing });
+          inserted.push(this.project(existing));
           continue;
+        }
+      }
+      if (tName === 'users') {
+        const dupUid = item['uid'] && store.rows.some((r) => r['uid'] === item['uid']);
+        const dupUsername =
+          item['username'] && store.rows.some((r) => r['username'] === item['username']);
+        if (dupUid || dupUsername) {
+          throw new Error('Unique constraint violation on users');
         }
       }
       const row = applyDefaults(this._table, item, store);
       store.rows.push(row);
-      inserted.push({ ...row });
+      inserted.push(this.project(row));
     }
     return inserted;
   }
@@ -554,6 +576,7 @@ class MockUpdateBuilder implements PromiseLike<any[]> {
   private _table: Table;
   private _set: Row = {};
   private _where?: any;
+  private _returningFields?: Record<string, any>;
 
   constructor(table: Table) {
     this._table = table;
@@ -569,8 +592,20 @@ class MockUpdateBuilder implements PromiseLike<any[]> {
     return this;
   }
 
-  returning() {
+  returning(fields?: Record<string, any>) {
+    this._returningFields = fields;
     return this;
+  }
+
+  private project(row: Row): Row {
+    if (!this._returningFields) return { ...row };
+    const out: Row = {};
+    for (const [alias, target] of Object.entries(this._returningFields)) {
+      if (isColumn(target)) {
+        out[alias] = row[getJsKeyForColumn(target)] ?? null;
+      }
+    }
+    return out;
   }
 
   private execute(): Row[] {
@@ -581,12 +616,13 @@ class MockUpdateBuilder implements PromiseLike<any[]> {
     for (const row of store.rows) {
       const ctx = new Map<string, Row>([[tName, row]]);
       if (!this._where || evaluateCondition(this._where, ctx)) {
+        const before = { ...row };
         for (const [k, v] of Object.entries(this._set)) {
           if (v !== undefined) {
-            row[k] = evalUpdateValue(v, row, this._table);
+            row[k] = evalUpdateValue(v, before, this._table);
           }
         }
-        updated.push({ ...row });
+        updated.push(this.project(row));
       }
     }
     return updated;
@@ -607,6 +643,7 @@ class MockUpdateBuilder implements PromiseLike<any[]> {
 class MockDeleteBuilder implements PromiseLike<any[]> {
   private _table: Table;
   private _where?: any;
+  private _returningFields?: Record<string, any>;
 
   constructor(table: Table) {
     this._table = table;
@@ -617,8 +654,20 @@ class MockDeleteBuilder implements PromiseLike<any[]> {
     return this;
   }
 
-  returning() {
+  returning(fields?: Record<string, any>) {
+    this._returningFields = fields;
     return this;
+  }
+
+  private project(row: Row): Row {
+    if (!this._returningFields) return { ...row };
+    const out: Row = {};
+    for (const [alias, target] of Object.entries(this._returningFields)) {
+      if (isColumn(target)) {
+        out[alias] = row[getJsKeyForColumn(target)] ?? null;
+      }
+    }
+    return out;
   }
 
   private execute(): Row[] {
@@ -630,13 +679,38 @@ class MockDeleteBuilder implements PromiseLike<any[]> {
     for (const row of store.rows) {
       const ctx = new Map<string, Row>([[tName, row]]);
       if (!this._where || evaluateCondition(this._where, ctx)) {
-        deleted.push({ ...row });
+        deleted.push(row);
       } else {
         kept.push(row);
       }
     }
     store.rows = kept;
-    return deleted;
+
+    if (deleted.length > 0) {
+      const deletedIds = new Set(deleted.map((r) => r['id']).filter((id) => id !== undefined));
+      if (tName === 'users') {
+        for (const child of ['device_sessions', 'bookmarks', 'bookmark_groups', 'search_history']) {
+          const childStore = tablesStore.get(child);
+          if (childStore) {
+            childStore.rows = childStore.rows.filter((r) => !deletedIds.has(r['userId']));
+          }
+        }
+      } else if (tName === 'bookmark_groups') {
+        const bmStore = tablesStore.get('bookmarks');
+        if (bmStore) {
+          for (const b of bmStore.rows) {
+            if (deletedIds.has(b['groupId'])) b['groupId'] = null;
+          }
+        }
+      } else if (tName === 'ocr_jobs') {
+        const draftStore = tablesStore.get('ocr_draft_records');
+        if (draftStore) {
+          draftStore.rows = draftStore.rows.filter((r) => !deletedIds.has(r['jobId']));
+        }
+      }
+    }
+
+    return deleted.map((r) => this.project(r));
   }
 
   then<TResult1 = any[], TResult2 = never>(

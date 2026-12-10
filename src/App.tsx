@@ -40,7 +40,10 @@ import {
   setMemorySessionToken,
 } from './lib/api.ts';
 import { auth, logOutFirebase } from './lib/firebase.ts';
-import { clearDecryptedMemoryCache } from './lib/offline-db.ts';
+import {
+  clearDecryptedMemoryCache,
+  queueOfflineBookmarkNote,
+} from './lib/offline-db.ts';
 import {
   EMPTY_FILTERS,
   type AppLanguage,
@@ -166,6 +169,7 @@ export default function App() {
       setUser(null);
       setBookmarks([]);
       setGroups([]);
+      setFilters(EMPTY_FILTERS);
       setPage('dashboard');
       setSelectedVoter(null);
       setModalVoter(null);
@@ -175,6 +179,9 @@ export default function App() {
   const bookmarkedVoterIds = new Set(bookmarks.map((b) => b.voterId));
 
   const handleToggleBookmark = async (voter: VoterRecord) => {
+    if (!isOnline) {
+      return;
+    }
     try {
       const existing = bookmarks.find((b) => b.voterId === voter.id);
       if (existing) {
@@ -196,6 +203,10 @@ export default function App() {
     groupId: number | null,
     note: string
   ) => {
+    if (!isOnline) {
+      await queueOfflineBookmarkNote(voterId, note);
+      return;
+    }
     await apiFetch('/api/bookmarks', {
       method: 'POST',
       body: JSON.stringify({ voterId, groupId, note }),
@@ -434,6 +445,7 @@ export default function App() {
               user={user}
               voter={selectedVoter}
               isBookmarked={bookmarkedVoterIds.has(selectedVoter.id)}
+              existingBookmark={bookmarks.find((b) => b.voterId === selectedVoter.id)}
               groups={groups}
               onClose={() => setPage('results')}
               onUpdated={(u) => {
@@ -520,6 +532,7 @@ export default function App() {
           user={user}
           voter={modalVoter}
           isBookmarked={bookmarkedVoterIds.has(modalVoter.id)}
+          existingBookmark={bookmarks.find((b) => b.voterId === modalVoter.id)}
           groups={groups}
           onClose={() => setModalVoter(null)}
           onUpdated={(u) => {

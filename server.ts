@@ -166,13 +166,13 @@ app.get('/api/auth/bootstrap-status', async (_req, res) => {
     await ensureInitialSampleDataset();
     const envPasscode = Boolean(process.env['ADMIN_PASSCODE']?.trim());
     const existingLocalAdmin = await db
-      .select({ id: users.id, username: users.username })
+      .select({ id: users.id, username: users.username, passwordHash: users.passwordHash })
       .from(users)
       .where(and(eq(users.role, 'admin')))
       .limit(5);
 
     const hasClaimedPasswordAdmin = existingLocalAdmin.some(
-      (u) => Boolean(u.username)
+      (u) => Boolean(u.username && u.passwordHash)
     );
 
     res.json({
@@ -1163,7 +1163,17 @@ app.post('/api/ocr/jobs', requireAuth, requirePermission('canImportOcr'), async 
     const totalPages = Math.max(1, Number(req.body?.totalPages || 1));
     let datasetId = Number(req.body?.datasetId || 0);
 
-    if (!datasetId) {
+    if (datasetId > 0) {
+      const [existingDs] = await db
+        .select({ id: datasets.id })
+        .from(datasets)
+        .where(eq(datasets.id, datasetId))
+        .limit(1);
+      if (!existingDs) {
+        res.status(404).json({ error: 'Selected dataset not found.' });
+        return;
+      }
+    } else {
       const district = String(req.body?.district || 'লক্ষ্মীপুর').trim();
       const upazila = String(req.body?.upazila || 'লক্ষ্মীপুর সদর').trim();
       const unionMunicipality = String(req.body?.unionMunicipality || 'লাহারকান্দি ইউনিয়ন').trim();
@@ -1740,7 +1750,17 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
     }
 
     let datasetId = Number(req.body?.datasetId || 0);
-    if (!datasetId) {
+    if (datasetId > 0) {
+      const [existingDs] = await db
+        .select({ id: datasets.id })
+        .from(datasets)
+        .where(eq(datasets.id, datasetId))
+        .limit(1);
+      if (!existingDs) {
+        res.status(404).json({ error: 'Selected dataset not found.' });
+        return;
+      }
+    } else {
       const first = rows[0] ?? {};
       const [created] = await db
         .insert(datasets)
@@ -2009,6 +2029,32 @@ app.post('/api/bookmarks', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
+    const [voterRow] = await db
+      .select({ id: voters.id })
+      .from(voters)
+      .where(eq(voters.id, voterId))
+      .limit(1);
+    if (!voterRow) {
+      res.status(404).json({ error: 'Voter record not found.' });
+      return;
+    }
+
+    if (groupId !== null) {
+      if (!Number.isFinite(groupId) || groupId <= 0) {
+        res.status(400).json({ error: 'Invalid bookmark group ID.' });
+        return;
+      }
+      const [ownedGroup] = await db
+        .select({ id: bookmarkGroups.id })
+        .from(bookmarkGroups)
+        .where(and(eq(bookmarkGroups.id, groupId), eq(bookmarkGroups.userId, req.authUser!.id)))
+        .limit(1);
+      if (!ownedGroup) {
+        res.status(404).json({ error: 'Bookmark group not found.' });
+        return;
+      }
+    }
+
     const existing = await db
       .select()
       .from(bookmarks)
@@ -2050,10 +2096,34 @@ app.patch('/api/bookmarks/:id', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Invalid bookmark ID.' });
       return;
     }
+
+    let nextGroupId: number | null | undefined = undefined;
+    if (req.body?.groupId !== undefined) {
+      if (req.body.groupId) {
+        const parsedGroupId = Number(req.body.groupId);
+        if (!Number.isFinite(parsedGroupId) || parsedGroupId <= 0) {
+          res.status(400).json({ error: 'Invalid bookmark group ID.' });
+          return;
+        }
+        const [ownedGroup] = await db
+          .select({ id: bookmarkGroups.id })
+          .from(bookmarkGroups)
+          .where(and(eq(bookmarkGroups.id, parsedGroupId), eq(bookmarkGroups.userId, req.authUser!.id)))
+          .limit(1);
+        if (!ownedGroup) {
+          res.status(404).json({ error: 'Bookmark group not found.' });
+          return;
+        }
+        nextGroupId = parsedGroupId;
+      } else {
+        nextGroupId = null;
+      }
+    }
+
     const [updated] = await db
       .update(bookmarks)
       .set({
-        ...(req.body?.groupId !== undefined ? { groupId: req.body.groupId ? Number(req.body.groupId) : null } : {}),
+        ...(nextGroupId !== undefined ? { groupId: nextGroupId } : {}),
         ...(req.body?.note !== undefined ? { note: normalizeBengaliText(String(req.body.note)) } : {}),
       })
       .where(and(eq(bookmarks.id, id), eq(bookmarks.userId, req.authUser!.id)))
@@ -2147,31 +2217,45 @@ app.post('/api/offline/sync', requireAuth, async (req: AuthRequest, res) => {
     ) as Array<{ voterId: number; note: string }>;
 
     if (validPending.length > 0) {
-      const voterIds = Array.from(new Set(validPending.map((p) => Number(p.voterId))));
-      const existingBookmarks = await db
-        .select()
-        .from(bookmarks)
-        .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.voterId, voterIds)));
-      const byVoterId = new Map(existingBookmarks.map((b) => [b.voterId, b]));
+      const candidateVoterIds = Array.from(new Set(validPending.map((p) => Number(p.voterId))));
+      const existingVoters = await db
+        .select({ id: voters.id })
+        .from(voters)
+        .where(inArray(voters.id, candidateVoterIds));
+      const validVoterIdSet = new Set(existingVoters.map((v) => v.id));
+      const filteredPending = validPending.filter((p) => validVoterIdSet.has(Number(p.voterId)));
 
-      const toInsertBookmarks: Array<typeof bookmarks.$inferInsert> = [];
-      const updatePromises: Promise<unknown>[] = [];
-      for (const item of validPending) {
-        const vid = Number(item.voterId);
-        const found = byVoterId.get(vid);
-        if (found) {
-          updatePromises.push(
-            db.update(bookmarks).set({ note: item.note }).where(eq(bookmarks.id, found.id))
-          );
-        } else {
-          toInsertBookmarks.push({ userId: user.id, voterId: vid, note: item.note });
+      if (filteredPending.length > 0) {
+        const voterIds = Array.from(new Set(filteredPending.map((p) => Number(p.voterId))));
+        const existingBookmarks = await db
+          .select()
+          .from(bookmarks)
+          .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.voterId, voterIds)));
+        const byVoterId = new Map(existingBookmarks.map((b) => [b.voterId, b]));
+
+        const toInsertBookmarks: Array<typeof bookmarks.$inferInsert> = [];
+        const updatePromises: Promise<unknown>[] = [];
+        for (const item of filteredPending) {
+          const vid = Number(item.voterId);
+          const found = byVoterId.get(vid);
+          if (found) {
+            updatePromises.push(
+              db.update(bookmarks).set({ note: normalizeBengaliText(item.note) }).where(eq(bookmarks.id, found.id))
+            );
+          } else {
+            toInsertBookmarks.push({
+              userId: user.id,
+              voterId: vid,
+              note: normalizeBengaliText(item.note),
+            });
+          }
         }
-      }
-      if (toInsertBookmarks.length > 0) {
-        await db.insert(bookmarks).values(toInsertBookmarks);
-      }
-      if (updatePromises.length > 0) {
-        await Promise.all(updatePromises);
+        if (toInsertBookmarks.length > 0) {
+          await db.insert(bookmarks).values(toInsertBookmarks);
+        }
+        if (updatePromises.length > 0) {
+          await Promise.all(updatePromises);
+        }
       }
     }
 
@@ -2275,14 +2359,19 @@ app.post('/api/admin/users', requireAuth, requireAdmin, async (req: AuthRequest,
     const role = String(req.body?.role || 'viewer');
     const customPermissions = req.body?.permissions as Partial<UserPermissions> | undefined;
 
-    if (!username || !displayName || password.length < 8) {
+    if (!username || username.length < 3 || !/^[a-z0-9_.-]+$/.test(username) || !displayName || password.length < 8) {
       res.status(400).json({
-        error: 'Username, display name, and password (8+ chars) are required.',
+        error: 'Valid username (3+ chars), display name, and password (8+ chars) are required.',
       });
       return;
     }
 
-    const basePerms = DEFAULT_ROLE_PERMISSIONS[role] ?? DEFAULT_ROLE_PERMISSIONS.viewer;
+    if (!DEFAULT_ROLE_PERMISSIONS[role]) {
+      res.status(400).json({ error: 'Invalid role specified.' });
+      return;
+    }
+
+    const basePerms = DEFAULT_ROLE_PERMISSIONS[role];
     const mergedPerms: UserPermissions = {
       ...basePerms,
       ...(customPermissions ?? {}),
@@ -2342,13 +2431,27 @@ app.patch('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthReq
     if (body.displayName !== undefined) updates.displayName = String(body.displayName);
     if (body.role !== undefined) {
       const nextRole = String(body.role);
+      if (!DEFAULT_ROLE_PERMISSIONS[nextRole]) {
+        res.status(400).json({ error: 'Invalid role specified.' });
+        return;
+      }
+      if (id === req.authUser!.id && nextRole !== 'admin') {
+        res.status(400).json({ error: 'You cannot demote your own active admin account.' });
+        return;
+      }
       updates.role = nextRole;
-      if (body.permissions === undefined && DEFAULT_ROLE_PERMISSIONS[nextRole]) {
+      if (body.permissions === undefined) {
         updates.permissions = DEFAULT_ROLE_PERMISSIONS[nextRole];
       }
     }
     if (body.permissions !== undefined) updates.permissions = body.permissions;
-    if (body.isActive !== undefined) updates.isActive = Boolean(body.isActive);
+    if (body.isActive !== undefined) {
+      if (id === req.authUser!.id && !Boolean(body.isActive)) {
+        res.status(400).json({ error: 'You cannot deactivate your own active admin account.' });
+        return;
+      }
+      updates.isActive = Boolean(body.isActive);
+    }
     if (body.newPassword && String(body.newPassword).length >= 8) {
       updates.passwordHash = hashPassword(String(body.newPassword));
     }

@@ -5,14 +5,36 @@ import {
   normalizeDobFormat,
 } from './security.ts';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env['GEMINI_API_KEY'],
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let cachedAiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = (
+    process.env['GEMINI_API_KEY'] ||
+    process.env['API_KEY'] ||
+    ''
+  ).trim();
+  if (!apiKey) {
+    throw new GeminiOcrError(
+      'GEMINI_API_KEY is not configured on the server. Please add or select your API key in Settings > Secrets.',
+      500,
+      false
+    );
+  }
+  if (!cachedAiClient || cachedAiClient.apiKey !== apiKey) {
+    cachedAiClient = {
+      apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      }),
+    };
+  }
+  return cachedAiClient.client;
+}
 
 export class GeminiOcrError extends Error {
   statusCode: number;
@@ -236,9 +258,7 @@ export async function extractBengaliVotersFromImage(
   };
   voters: OcrExtractedVoter[];
 }> {
-  if (!process.env['GEMINI_API_KEY']) {
-    throw new GeminiOcrError('GEMINI_API_KEY is not configured on the server.', 500, false);
-  }
+  const ai = getGeminiClient();
 
   const cleanBase64 = base64Data.includes(',')
     ? base64Data.split(',')[1] ?? base64Data
@@ -350,14 +370,13 @@ Default Gender: ${context.defaultGender || ''}`;
           },
           config: {
             systemInstruction,
-            temperature: 0,
             maxOutputTokens: 16384,
             abortSignal: AbortSignal.timeout(45_000),
             responseMimeType: 'application/json',
             responseSchema,
             ...(candidate.useLowThinking
               ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
+              : { temperature: 0 }),
           },
         });
         responseText = response.text;
